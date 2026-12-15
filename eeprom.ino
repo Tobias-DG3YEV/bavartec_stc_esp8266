@@ -72,47 +72,82 @@ void load() {
   if (config.mqtt.pass[0] == UCHAR_MAX) {
     config.mqtt.pass[0] = '\0';
   }
+
+  // erased flash reads 0xFF, which is "not paired"
+  if (config.auth.magic != AUTH_MAGIC) {
+    config.auth.magic = 0;
+    memset(config.auth.key, 0, sizeof(config.auth.key));
+  }
+}
+
+// Inputs reach reconfig() from the local API and from MQTT, so every value is
+// range-checked; a malformed message must never crash the controller.
+constexpr double TEMP_MIN = -40 + KELVIN;
+constexpr double TEMP_MAX = 60 + KELVIN;
+constexpr double SLOPE_MIN = 0.1;
+constexpr double SLOPE_MAX = 10;
+
+boolean parseTemperature(const String &value, double &out) {
+  const double t = value.toDouble();
+
+  if (!(t >= TEMP_MIN && t <= TEMP_MAX)) { // also rejects NaN
+    return false;
+  }
+
+  out = t;
+  return true;
+}
+
+boolean parseSchedule(const String &value, unsigned char (&out)[168]) {
+  if (value.length() != sizeof(out)) {
+    return false;
+  }
+
+  for (size_t i = 0; i < sizeof(out); i++) {
+    const char c = value.charAt(i);
+
+    if (c != '0' && c != '1') {
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < sizeof(out); i++) {
+    out[i] = value.charAt(i) == '1';
+  }
+
+  return true;
 }
 
 boolean reconfig(const String &key, const String &value) {
+  double t;
+
   if (key.equals("enabled")) {
     if (value.equals("true")) {
       config.enabled = true;
     } else if (value.equals("false")) {
       config.enabled = false;
+    } else {
+      return false;
     }
   } else if (key.equals("noControlValue")) {
-    config.noControlValue = value.toDouble();
+    if (!parseTemperature(value, t)) return false;
+    config.noControlValue = t;
   } else if (key.equals("controlValue")) {
-    config.controlValue = value.toDouble();
+    if (!parseTemperature(value, t)) return false;
+    config.controlValue = t;
   } else if (key.equals("nightValue")) {
-    config.nightValue = value.toDouble();
+    if (!parseTemperature(value, t)) return false;
+    config.nightValue = t;
   } else if (key.equals("slope")) {
-    config.slope = value.toDouble();
+    const double slope = value.toDouble();
+
+    if (!(slope >= SLOPE_MIN && slope <= SLOPE_MAX)) return false;
+
+    config.slope = slope;
   } else if (key.equals("weekly")) {
-    assert(value.length() == sizeof(config.weekly));
-
-    for (size_t i = 0; i < sizeof(config.weekly); i++) {
-      const char c = value.charAt(i);
-
-      if (c == '0') {
-        config.weekly[i] = false;
-      } else if (c == '1') {
-        config.weekly[i] = true;
-      }
-    }
+    if (!parseSchedule(value, config.weekly)) return false;
   } else if (key.equals("nightly")) {
-    assert(value.length() == sizeof(config.nightly));
-
-    for (size_t i = 0; i < sizeof(config.nightly); i++) {
-      const char c = value.charAt(i);
-
-      if (c == '0') {
-        config.nightly[i] = false;
-      } else if (c == '1') {
-        config.nightly[i] = true;
-      }
-    }
+    if (!parseSchedule(value, config.nightly)) return false;
   } else {
     return false;
   }

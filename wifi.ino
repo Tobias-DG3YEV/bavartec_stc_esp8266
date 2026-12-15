@@ -16,17 +16,38 @@ const __FlashStringHelper* statusName(const wl_status_t status) {
   return F("WL_UNKNOWN");
 }
 
+// The setup access point used the same Wi-Fi password on every device (and
+// hard-coded in the Android app). A universal default password is not
+// acceptable under RED (EN 18031-1, 6.2.5.1), and no current client uses the AP
+// (provisioning is done with ESP-Touch). It is therefore off. A build can turn
+// it back on with -DSTC_SETUP_AP, but must then supply a per-device password:
+//   -DSTC_SETUP_AP -DSTC_SETUP_AP_PASSWORD='"..."'
+#ifdef STC_SETUP_AP
+  #ifndef STC_SETUP_AP_PASSWORD
+    #error "STC_SETUP_AP needs a per-device -DSTC_SETUP_AP_PASSWORD"
+  #endif
+
 const IPAddress apIP(172, 217, 28, 206);
 const IPAddress netMask(255, 255, 255, 0);
 
 const char SSID[] = "Smart Thermo Control";
-const char PASSWORD[] = "smart-thermo-control";
+const char PASSWORD[] = STC_SETUP_AP_PASSWORD;
+
+DNSServer dns;
+#endif
+
 const char HOSTNAME[] = "smart-thermo-control";
+
+WiFiMode_t idleWiFiMode() {
+#ifdef STC_SETUP_AP
+  return WIFI_AP_STA;
+#else
+  return WIFI_STA;
+#endif
+}
 
 int wifiRetryCount = 0;
 unsigned long wifiRetryWait = 0;
-
-DNSServer dns;
 
 boolean wifiAsUsual() {
   return WiFi.status() == WL_CONNECTED && !smartConfigActive;
@@ -46,13 +67,17 @@ void setupWiFi() {
   // reset to healthy state
   WiFi.disconnect();
   WiFi.mode(WIFI_OFF);
-  WiFi.mode(WIFI_AP_STA);
+  WiFi.mode(idleWiFiMode());
   schedule(false);
 
+#ifdef STC_SETUP_AP
   setupAP();
+#endif
+
   setupMDNS();
 }
 
+#ifdef STC_SETUP_AP
 boolean setupAP() {
   WiFi.softAPConfig(apIP, apIP, netMask);
 
@@ -69,6 +94,7 @@ boolean setupAP() {
   dns.start(53, "*", ip);
   return true;
 }
+#endif
 
 boolean setupMDNS() {
   if (!MDNS.begin(HOSTNAME)) {
@@ -97,7 +123,9 @@ void loopWiFi() {
     statusLED = 0x0;
   }
 
+#ifdef STC_SETUP_AP
   dns.processNextRequest();
+#endif
 
   if (WiFi.isConnected()) {
     // WiFi::softAPgetStationNum breaks pending connections to AP

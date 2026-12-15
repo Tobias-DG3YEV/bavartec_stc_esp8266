@@ -211,9 +211,10 @@ const OUTPUT_TYPE typeOutput(const SENSOR sensor) {
 }
 
 const Eich eichSensor(const SENSOR sensor) {
-  double beta;
-  double r0;
-  double t0;
+  // NaN for SENSOR::UNKNOWN instead of uninitialised stack garbage
+  double beta = nan("");
+  double r0 = nan("");
+  double t0 = nan("");
 
   switch (sensor) {
     case SENSOR::QAC31:

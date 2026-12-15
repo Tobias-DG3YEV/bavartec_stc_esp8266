@@ -2,3 +2,4 @@
 !flash/*.bin
 data/
 *.key
+__pycache__/

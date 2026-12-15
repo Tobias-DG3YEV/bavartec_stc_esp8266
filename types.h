@@ -100,6 +100,11 @@ struct MQTTConfig {
   }
 };
 
+struct AuthConfig {
+  uint8_t magic; // 0xA5 = paired; erased flash (0xFF) = not paired
+  uint8_t key[32]; // pairing key; flash is not encrypted on the ESP8266, see docs/SECURITY.md
+};
+
 struct Config {
   WifiConfig wifi;
 
@@ -117,4 +122,6 @@ struct Config {
   unsigned char nightly[168]; // boolean
 
   MQTTConfig mqtt;
+
+  AuthConfig auth; // keep last: appending preserves the stored layout of older firmware
 };

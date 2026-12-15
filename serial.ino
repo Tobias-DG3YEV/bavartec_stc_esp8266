@@ -30,11 +30,12 @@ void serialTerm(const String &input) {
     return;
   }
 
-  Serial.print(F("Received \""));
-  Serial.print(input);
-  Serial.println(F("\""));
-
   const String cmd = input.substring(0, space0);
+
+  // do not echo the credentials of the WIFI command
+  Serial.print(F("Received \""));
+  Serial.print(cmd.equals("WIFI") ? cmd + " ..." : input);
+  Serial.println(F("\""));
 
   if (cmd.equals("ADCCAL")) {
     const int space1 = input.indexOf(' ', space0 + 1);

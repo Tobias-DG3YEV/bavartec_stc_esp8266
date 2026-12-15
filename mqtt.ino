@@ -4,6 +4,8 @@
 
 #include <PubSubClient.h>
 
+#include "stc_policy.h"
+
 const __FlashStringHelper* stateName(const int state) {
   switch (state) {
     case -4: return F("MQTT_CONNECTION_TIMEOUT");
@@ -35,41 +37,41 @@ void resetMQTT() {
   initMQTT();
 }
 
+boolean validHostname(const String &host) {
+  return stc::validHostname(host.c_str());
+}
+
+// Credentials are only ever sent over TLS, except to a broker on the local network.
+boolean mqttTransportAllowed(const String &host, const uint16_t port) {
+  return stc::transportAllowed(host.c_str(), port);
+}
+
+// Topic: user/<user>/device/<mac>/<setting>. Anything else is ignored; a
+// malformed message from the network must never crash the controller.
 void mqttCallback(const char* topicRaw, const uint8_t* payload, const unsigned int length) {
+  if (length > 256) {
+    return;
+  }
+
+  String prefix = "user/";
+  prefix += config.mqtt.user;
+  prefix += "/device/";
+  prefix += WiFi.macAddress();
+  prefix += "/";
+
   const String topic = String(topicRaw);
 
-  char valueRaw[length + 1];
+  if (!topic.startsWith(prefix)) {
+    return;
+  }
+
+  const String key = topic.substring(prefix.length());
+
+  char valueRaw[257];
   memcpy(valueRaw, payload, length);
   valueRaw[length] = '\0';
-  const String value = String(valueRaw);
 
-  const int delimiter0 = topic.indexOf('/');
-  assert(delimiter0 > 0);
-
-  const String word0 = topic.substring(0, delimiter0);
-  assert(word0.equals("user"));
-
-  const int delimiter1 = topic.indexOf('/', delimiter0 + 1);
-  assert(delimiter1 > 0);
-
-  const String word1 = topic.substring(delimiter0 + 1, delimiter1);
-  assert(word1.equals(config.mqtt.user));
-
-  const int delimiter2 = topic.indexOf('/', delimiter1 + 1);
-  assert(delimiter2 > 0);
-
-  const String word2 = topic.substring(delimiter1 + 1, delimiter2);
-  assert(word2.equals("device"));
-
-  const int delimiter3 = topic.indexOf('/', delimiter2 + 1);
-  assert(delimiter3 > 0);
-
-  const String word3 = topic.substring(delimiter2 + 1, delimiter3);
-  assert(word3.equals(WiFi.macAddress()));
-
-  const String key = topic.substring(delimiter3 + 1);
-
-  if (reconfig(key, value)) {
+  if (reconfig(key, String(valueRaw))) {
     save();
   }
 }
@@ -155,6 +157,17 @@ void loopMQTT_STA() {
   lastState = state;
 
   if (config.mqtt.user[0] == '\0' || state == MQTT_CONNECTED || time - lastConnect < mqttRetryWait) {
+    return;
+  }
+
+  if (!mqttTransportAllowed(String(config.mqtt.server), config.mqtt.port)) {
+    static boolean warned = false;
+
+    if (!warned) {
+      Serial.println(F("MQTT: refusing to send credentials unencrypted; use port 8883"));
+      warned = true;
+    }
+
     return;
   }
 

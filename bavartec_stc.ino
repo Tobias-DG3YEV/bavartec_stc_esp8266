@@ -53,6 +53,7 @@ void loop() {
   loopMQTT();
   loopSerial();
   loopSmartConfig();
+  loopAuth();
 
   schedule(false);
 }

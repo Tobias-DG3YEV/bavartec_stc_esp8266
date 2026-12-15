@@ -12,6 +12,8 @@ const __FlashStringHelper* scStatusName(const sc_status status) {
   return F("SC_STATUS_UNKNOWN");
 }
 
+constexpr unsigned long LONG_PRESS_MS = 3000;
+
 boolean smartConfigActive = false;
 sc_status smartConfigStatus;
 unsigned long smartConfigStarted;
@@ -33,7 +35,7 @@ void beginSmartConfig() {
 void stopSmartConfig() {
   smartconfig_stop();
   smartConfigActive = false;
-  WiFi.mode(WIFI_AP_STA);
+  WiFi.mode(idleWiFiMode());
   Serial.println(F("stop smart config"));
 }
 
@@ -44,8 +46,11 @@ void smartConfigCallback(sc_status status, void* result) {
   if (status == SC_STATUS_LINK) {
     station_config* sta_conf = reinterpret_cast<station_config*>(result);
 
-    memcpy(config.wifi.ssid, sta_conf->ssid, 32);
-    memcpy(config.wifi.pass, sta_conf->password, 64);
+    // The stored fields are 32/64 bytes and the source is not guaranteed to be
+    // NUL-terminated; an unterminated SSID would run into the password field.
+    // (A 32-byte SSID is truncated to 31: the stored layout has no room for the NUL.)
+    strlcpy(config.wifi.ssid, reinterpret_cast<const char*>(sta_conf->ssid), sizeof(config.wifi.ssid));
+    strlcpy(config.wifi.pass, reinterpret_cast<const char*>(sta_conf->password), sizeof(config.wifi.pass));
 
     wifi_station_set_config(sta_conf);
     wifi_station_disconnect();
@@ -57,7 +62,10 @@ void smartConfigCallback(sc_status status, void* result) {
 }
 
 void loopSmartConfig() {
-  if (pressTime > 0) {
+  if (pressTime >= LONG_PRESS_MS) {
+    // long press = physical presence: opens the window in which the app may pair
+    openPairing();
+  } else if (pressTime > 0) {
     if (smartConfigActive) {
       stopSmartConfig();
     } else {

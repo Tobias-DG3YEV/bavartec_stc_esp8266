@@ -2,16 +2,28 @@
 
 ESP8266WebServer server(80);
 
+// Registers a handler that only runs for correctly signed requests.
+void onSecure(const char* uri, void (*handler)()) {
+  server.on(uri, [handler]() {
+    if (authorize()) {
+      handler();
+      authBody = "";
+    }
+  });
+}
+
 void setupServer() {
-  server.on("/config/input", handleConfigInput);
-  server.on("/config/mqtt", handleConfigMQTT);
-  server.on("/config/sensor", handleConfigSensor);
-  server.on("/config/wifi", handleConfigWifi);
-  server.on("/control", handleControl);
-  server.on("/debug/listen", handleListen);
-  server.on("/debug/query", handleQuery);
-  server.on("/restart", handleRestart);
-  server.on("/update", handleUpdate);
+  setupAuth();
+
+  onSecure("/config/input", handleConfigInput);
+  onSecure("/config/mqtt", handleConfigMQTT);
+  onSecure("/config/sensor", handleConfigSensor);
+  onSecure("/config/wifi", handleConfigWifi);
+  onSecure("/control", handleControl);
+  onSecure("/debug/listen", handleListen);
+  onSecure("/debug/query", handleQuery);
+  onSecure("/restart", handleRestart);
+  onSecure("/update", handleUpdate);
 
   server.on("/generate_204", handleGenerate204);
   server.begin();
@@ -31,7 +43,7 @@ void handleGenerate204() {
 }
 
 void handleConfigInput() {
-  const String typeArg = server.arg("type");
+  const String typeArg = authArg("type");
 
   if (typeArg.length() == 0) {
     String text = "type=";
@@ -69,13 +81,35 @@ void handleConfigInput() {
   server.send(200, "text/plain", text.c_str());
 }
 
-void handleConfigMQTT() {
-  const String serverArg = server.arg("server");
-  const String portArg = server.arg("port");
-  const String userArg = server.arg("user");
-  const String passArg = server.arg("pass");
+void handleBadRequest() {
+  server.send(400, "text/plain", "invalid");
+}
 
-  config.mqtt = MQTTConfig(serverArg, portArg, userArg, passArg);
+void handleConfigMQTT() {
+  const String serverArg = authArg("server");
+  const String portArg = authArg("port");
+  const String userArg = authArg("user");
+
+  char pass[stc::SECRET_MAX + 1];
+  const boolean hasPass = authSecret("pass", pass, sizeof(pass));
+
+  // no fields at all: forget the broker (app "reset")
+  const boolean reset = serverArg.length() == 0 && portArg.length() == 0 && userArg.length() == 0 && !hasPass;
+
+  if (!reset) {
+    const long port = portArg.toInt();
+
+    if (!hasPass || !validHostname(serverArg) || port < 1 || port > 65535 || userArg.length() >= sizeof(config.mqtt.user) || !mqttTransportAllowed(serverArg, static_cast<uint16_t>(port))) {
+      stc::wipe(pass, sizeof(pass));
+      handleBadRequest();
+      return;
+    }
+  } else {
+    pass[0] = '\0';
+  }
+
+  config.mqtt = MQTTConfig(serverArg, portArg, userArg, String(pass));
+  stc::wipe(pass, sizeof(pass));
   save();
 
   server.send(204);
@@ -85,20 +119,25 @@ void handleConfigMQTT() {
 }
 
 void handleConfigSensor() {
-  const String sensorArg = server.arg("sensor");
-  const String eichArg = server.arg("eich");
+  const String sensorArg = authArg("sensor");
+  const String eichArg = authArg("eich");
 
-  config.sensor = sensorByName(sensorArg.c_str());
-  config.eich = eichSensor(config.sensor);
+  // work on copies: the live config must not change if the input is malformed
+  const SENSOR sensor = sensorByName(sensorArg.c_str());
+  Eich eich = eichSensor(sensor);
 
-  double acc = config.eich.beta;
+  double acc = eich.beta;
   double count = 1;
 
   int index = 0;
 
-  while (index < eichArg.length()) {
+  while (index < static_cast<int>(eichArg.length())) {
     const int delimiter0 = eichArg.indexOf(' ', index);
-    assert(delimiter0 > 0);
+
+    if (delimiter0 <= index) {
+      handleBadRequest();
+      return;
+    }
 
     int delimiter1 = eichArg.indexOf(' ', delimiter0 + 1);
 
@@ -110,7 +149,7 @@ void handleConfigSensor() {
     const double r = eichArg.substring(delimiter0 + 1, delimiter1).toDouble();
 
     double weight;
-    const double beta = calcBeta(config.sensor, t, r, weight);
+    const double beta = calcBeta(sensor, t, r, weight);
 
     if (!isnan(beta) && weight >= 1) {
       acc += beta * weight;
@@ -120,7 +159,9 @@ void handleConfigSensor() {
     index = delimiter1 + 1;
   }
 
-  config.eich.beta = acc / count;
+  eich.beta = acc / count;
+  config.sensor = sensor;
+  config.eich = eich;
   save();
 
   checkSoon = true;
@@ -130,10 +171,20 @@ void handleConfigSensor() {
 }
 
 void handleConfigWifi() {
-  const String ssidArg = server.arg("ssid");
-  const String passArg = server.arg("pass");
+  const String ssidArg = authArg("ssid");
 
-  config.wifi = WifiConfig(ssidArg, passArg);
+  char pass[stc::SECRET_MAX + 1];
+  const boolean hasPass = authSecret("pass", pass, sizeof(pass));
+
+  // ssid[32] and pass[64] in the stored layout must keep their terminating NUL
+  if (ssidArg.length() == 0 || ssidArg.length() >= sizeof(config.wifi.ssid) || !hasPass || strlen(pass) >= sizeof(config.wifi.pass)) {
+    stc::wipe(pass, sizeof(pass));
+    handleBadRequest();
+    return;
+  }
+
+  config.wifi = WifiConfig(ssidArg, String(pass));
+  stc::wipe(pass, sizeof(pass));
   save();
 
   server.send(204);
@@ -142,18 +193,29 @@ void handleConfigWifi() {
   resetWifi();
 }
 
-void handleControl() {
-  for (int i = 0; i < server.args(); i++) {
-    const String key = server.argName(i);
-    const String value = server.arg(i);
+boolean controlRejected = false;
 
-    if (value.length()) {
-      reconfig(key, value);
-    }
+void applyControlArg(const String& key, const String& value) {
+  if (value.length() && !reconfig(key, value)) {
+    controlRejected = true;
+  }
+}
+
+void handleControl() {
+  // all or nothing: a request with one bad value changes nothing
+  static Config backup;
+  backup = config;
+
+  controlRejected = false;
+  forEachAuthArg(applyControlArg);
+
+  if (controlRejected) {
+    config = backup;
+    handleBadRequest();
+    return;
   }
 
   checkSoon = true;
-
   save();
   server.send(204);
 }
@@ -191,8 +253,6 @@ void handleQuery() {
   text += VERSION;
   text += "&version-data=";
   text += VERSION_DATA;
-  text += "&wifi.ssid=";
-  text += config.wifi.ssid;
   text += "&adccal.slope=";
   text += to_string(config.adccal.slope, 7, "%.4f");
   text += "&adccal.offset=";
