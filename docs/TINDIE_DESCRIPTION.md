@@ -52,4 +52,4 @@ The initial idea of the author was to find a cheap and easy way to improve heati
 
 It is simple to install. You need no changes, updates or modifications on the original HVAC system. The only thing you need is to insert this little box into your sensor wiring. It is open source, so you can modify and adapt any feature you want.
 
-Local configuration is protected: the app pairs with the box once by a button press, and passwords are sent encrypted.
+Access is protected: a phone pairs with the box once by a button press. From then on, everything the app and the box exchange in your network is encrypted, and other devices cannot control the box.

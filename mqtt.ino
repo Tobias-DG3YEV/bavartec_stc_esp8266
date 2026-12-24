@@ -1,7 +1,3 @@
-#define MQTT_MAX_PACKET_SIZE 512
-#define MQTT_KEEPALIVE 60
-#define MQTT_SOCKET_TIMEOUT 60
-
 #include <PubSubClient.h>
 
 #include "stc_policy.h"
@@ -26,12 +22,14 @@ const __FlashStringHelper* stateName(const int state) {
 int mqttRetryCount = 0;
 unsigned long mqttRetryWait = 0;
 
+boolean mqttProbed = false;
+
 PubSubClient mqttClient;
-WiFiClient* mqttWifiClient = nullptr;
 
 void resetMQTT() {
   mqttRetryCount = 0;
   mqttRetryWait = 0;
+  mqttProbed = false;
   mqttClient.disconnect();
 
   initMQTT();
@@ -53,11 +51,7 @@ void mqttCallback(const char* topicRaw, const uint8_t* payload, const unsigned i
     return;
   }
 
-  String prefix = "user/";
-  prefix += config.mqtt.user;
-  prefix += "/device/";
-  prefix += WiFi.macAddress();
-  prefix += "/";
+  const String prefix = mqttTopic("");
 
   const String topic = String(topicRaw);
 
@@ -72,6 +66,7 @@ void mqttCallback(const char* topicRaw, const uint8_t* payload, const unsigned i
   valueRaw[length] = '\0';
 
   if (reconfig(key, String(valueRaw))) {
+    checkSoon = true;
     save();
   }
 }
@@ -81,20 +76,31 @@ void setupMQTT() {
 }
 
 void initMQTT() {
-  if (mqttWifiClient && mqttWifiClient != &wifiClientSecure) {
-    delete mqttWifiClient;
-    mqttWifiClient = nullptr;
-  }
+  static WiFiClient plain;
 
-  if (config.mqtt.port == 8883 || config.mqtt.port == 443) {
-    mqttWifiClient = &wifiClientSecure;
-  } else {
-    mqttWifiClient = new WiFiClient();
-  }
+  // PubSubClient compiles separately and ignores #defines made here. Its default of
+  // 256 bytes is too small for a schedule with a long user name.
+  mqttClient.setBufferSize(512);
+  mqttClient.setKeepAlive(60);
+  mqttClient.setSocketTimeout(5); // loop() stands still meanwhile
 
-  mqttClient.setClient(*mqttWifiClient);
+  mqttClient.setClient(mqttTLS() ? static_cast<WiFiClient&>(wifiClientSecure) : plain);
   mqttClient.setServer(config.mqtt.server, config.mqtt.port);
   mqttClient.setCallback(mqttCallback);
+}
+
+boolean mqttTLS() {
+  return config.mqtt.port == 8883 || config.mqtt.port == 443;
+}
+
+String mqttTopic(const char* leaf) {
+  String topic = "user/";
+  topic += config.mqtt.user;
+  topic += "/device/";
+  topic += WiFi.macAddress();
+  topic += "/";
+  topic += leaf;
+  return topic;
 }
 
 void loopMQTT() {
@@ -108,55 +114,33 @@ void loopMQTT() {
     return;
   }
 
-  static unsigned long lastPublish = 1E9;
+  static unsigned long lastPublish = 0;
   const unsigned long time = millis();
 
   if (time - lastPublish < 60 * 1000) {
     return;
   }
 
-  {
-    String topic = "user/";
-    topic += config.mqtt.user;
-    topic += "/device/";
-    topic += WiFi.macAddress();
-    topic += "/#";
-    mqttClient.subscribe(topic.c_str());
-  }
+  lastPublish = time;
 
-  {
-    String topic = "user/";
-    topic += config.mqtt.user;
-    topic += "/device/";
-    topic += WiFi.macAddress();
-    topic += "/sensorTemperature";
-
-    const String payload = to_string(sensorTemperature, 7, "%.2f");
-
-    mqttClient.publish(topic.c_str(), payload.c_str());
-    lastPublish = time;
+  // while control is off nothing is measured and the last value is stale
+  if (controlActive && isfinite(sensorTemperature)) {
+    mqttClient.publish(mqttTopic("sensorTemperature").c_str(), to_string(sensorTemperature, "%.2f").c_str());
   }
 }
 
 void loopMQTT_STA() {
   static int lastState = MQTT_DISCONNECTED;
-  static unsigned long lastConnect = 1E9;
+  static unsigned long lastConnect = 0;
 
   const int state = mqttClient.state();
-  const unsigned long time = millis();
 
   if (lastState != state) {
     Serial.println(stateName(state));
-
-    if (state == MQTT_CONNECTED) {
-      mqttRetryCount = 0;
-      mqttRetryWait = 0;
-    }
+    lastState = state;
   }
 
-  lastState = state;
-
-  if (config.mqtt.user[0] == '\0' || state == MQTT_CONNECTED || time - lastConnect < mqttRetryWait) {
+  if (config.mqtt.user[0] == '\0' || state == MQTT_CONNECTED || (mqttRetryWait && millis() - lastConnect < mqttRetryWait)) {
     return;
   }
 
@@ -171,18 +155,30 @@ void loopMQTT_STA() {
     return;
   }
 
-  Serial.print(F("Connecting to MQTT: "));
-  Serial.println(config.mqtt.user);
-
-  if (config.mqtt.port == 8883 || config.mqtt.port == 443) {
-    setClock();
+  // certificates cannot be checked without the time
+  if (mqttTLS() && !clockSet) {
+    return;
   }
 
-  if (mqttWifiClient == &wifiClientSecure && wifiClientSecure.probeMaxFragmentLength(config.mqtt.server, config.mqtt.port, 1024)) {
-    wifiClientSecure.setBufferSizes(1024, 1024);
+  Serial.println(F("Connecting to MQTT"));
+
+  // costs a connection of its own, so ask each server only once
+  if (mqttTLS() && !mqttProbed) {
+    mqttProbed = true;
+
+    if (wifiClientSecure.probeMaxFragmentLength(config.mqtt.server, config.mqtt.port, 1024)) {
+      wifiClientSecure.setBufferSizes(1024, 1024);
+    }
   }
 
-  mqttClient.connect(WiFi.macAddress().c_str(), config.mqtt.user, config.mqtt.pass);
+  if (mqttClient.connect(WiFi.macAddress().c_str(), config.mqtt.user, config.mqtt.pass)) {
+    // once per connection: every new subscription makes the broker resend retained messages
+    mqttClient.subscribe(mqttTopic("#").c_str());
+    mqttRetryCount = 0;
+    mqttRetryWait = 0;
+    return;
+  }
+
   lastConnect = millis();
 
   // randomized truncated binary exponential backoff

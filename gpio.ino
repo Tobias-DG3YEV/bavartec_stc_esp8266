@@ -24,7 +24,8 @@ constexpr uint8_t PIN_CONTROL_2 = 12;
 constexpr uint8_t PIN_CONTROL_3 = 14;
 constexpr uint8_t PIN_STATUS_LED = 16;
 
-unsigned long pressTime = 0;
+unsigned long pressTime = 0; // length of the press that ended in this iteration, else 0
+unsigned long holdTime = 0; // how long the button has been held so far, else 0
 unsigned long statusLED = 0x0;
 
 double sensorReading;
@@ -37,10 +38,15 @@ double controlFrequency1;
 double controlFrequency2;
 double controlFrequency3;
 
+// the values above are being updated and the relay is on
+boolean controlActive = false;
+
 // factory testing
 boolean redpencil = false;
 
 boolean checkSoon = false;
+
+void IRAM_ATTR buttonChanged(); // the builder makes no prototype for this one
 
 void setupGPIO() {
   pinMode(PIN_BUTTON, INPUT);
@@ -53,28 +59,45 @@ void setupGPIO() {
   digitalWrite(PIN_RELAY, LOW);
   digitalWrite(PIN_STATUS_LED, LOW);
 
+  attachInterrupt(digitalPinToInterrupt(PIN_BUTTON), buttonChanged, CHANGE);
+
   pwm_init(PWM_PERIOD, pwm_duty_init, PWM_MAX_CHANNELS, io_info);
 }
 
+// The button is timed by interrupt, because a TLS handshake or an unreachable
+// server can keep loop() from running for seconds.
+constexpr unsigned long DEBOUNCE_MS = 30;
+
+volatile unsigned long buttonDown = 0;
+volatile unsigned long buttonUp = 0;
+volatile boolean buttonReleased = false;
+
+void IRAM_ATTR buttonChanged() {
+  const unsigned long now = millis();
+
+  if (!digitalRead(PIN_BUTTON)) {
+    buttonUp = now;
+    buttonReleased = true;
+  } else if (now - buttonUp >= DEBOUNCE_MS) {
+    buttonDown = now; // otherwise contact bounce: the same press goes on
+  }
+}
+
 void checkButton() {
-  static boolean wasPressed = false;
-  static unsigned long pressedSince;
+  pressTime = 0;
+  holdTime = 0;
 
-  const boolean pressed = digitalRead(PIN_BUTTON);
+  noInterrupts();
+  const unsigned long now = millis();
 
-  if (wasPressed == pressed) {
-    pressTime = 0;
-    return;
+  if (digitalRead(PIN_BUTTON)) {
+    holdTime = now - buttonDown;
+  } else if (buttonReleased && now - buttonUp >= DEBOUNCE_MS) {
+    buttonReleased = false;
+    pressTime = buttonUp - buttonDown;
   }
 
-  wasPressed = pressed;
-
-  if (pressed) {
-    pressedSince = millis();
-    pressTime = 0;
-  } else {
-    pressTime = millis() - pressedSince;
-  }
+  interrupts();
 }
 
 boolean setActive(const boolean active) {
@@ -104,7 +127,7 @@ void loopGPIO() {
   checkButton();
   digitalWrite(PIN_STATUS_LED, time & statusLED ? HIGH : LOW);
 
-  static unsigned long lastChecked = 1E9;
+  static unsigned long lastChecked = 0;
   static boolean lastGood = true;
 
   if (checkSoon) {
@@ -114,7 +137,8 @@ void loopGPIO() {
   }
 
   const boolean probablyGood = lastGood || time - lastChecked >= 3600 * 1000;
-  const boolean active = ((config.enabled && probablyGood) || redpencil) && config.sensor != SENSOR::UNKNOWN;
+  controlActive = ((config.enabled && probablyGood) || redpencil) && config.sensor != SENSOR::UNKNOWN;
+  const boolean active = controlActive;
 
   setActive(active);
 
@@ -155,7 +179,9 @@ boolean coreGPIO() {
   const CONTROL_STATUS controlStatus = control(controlResistance, controlFrequency1, controlFrequency2, controlFrequency3, config.sensor);
   boolean controlGood = true;
 
-  if (controlStatus != CONTROL_STATUS::GOOD) {
+  if (controlStatus == CONTROL_STATUS::ERROR) {
+    controlGood = false;
+  } else if (controlStatus != CONTROL_STATUS::GOOD) {
     const double high = toResistance(config.sensor, config.eich, max(sensorTemperature, controlTemperature));
     const double low = toResistance(config.sensor, config.eich, min(sensorTemperature, controlTemperature));
 
@@ -176,6 +202,10 @@ boolean coreGPIO() {
   return sensorGood && controlGood;
 }
 
+// An open input reads 1023 sixteen times, which adcRead() turns into 4093 / 4096.
+// (The old limit of 1.0 could not be reached, so a broken wire went unnoticed.)
+constexpr double ADC_SATURATED = 4088 / 4096.0;
+
 double adcRead() {
   uint16_t acc = 0;
 
@@ -195,14 +225,14 @@ boolean sensorRead(const INPUT_TYPE type, double &reading, double &voltage, doub
   voltage = reading * config.adccal.slope + config.adccal.offset; // linear regression
   resistance = inputReference(type) * voltage / (3.3 - voltage); // voltage divider
   resistance = 1 / (1 / resistance - 1 / 1e6); // pulldown resistor
-  return reading < 1.0;
+  return reading < ADC_SATURATED;
 }
 
 double controlFunc(const double sensorValue) {
-  const int time = weekHour();
+  const int time = weekHour(); // -1: clock not set, behave as in heating hours
 
-  const double noControlValue = config.nightly[time] && time >= 0 ? config.nightValue : config.noControlValue;
-  const double controlValue = config.weekly[time] || time < 0 ? config.controlValue : config.nightValue;
+  const double noControlValue = time >= 0 && config.nightly[time] ? config.nightValue : config.noControlValue;
+  const double controlValue = time < 0 || config.weekly[time] ? config.controlValue : config.nightValue;
 
   return sensorValue + (noControlValue - controlValue) * (1 / config.slope + 1);
 }

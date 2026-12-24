@@ -1,165 +1,154 @@
-# Security and RED assessment — Smart Thermo Control
+# Security and RED assessment of the Smart Thermo Control
 
-Scope: this firmware (ESP8266), the Flutter app (`bavartec_stc_flutter`), the MQTT
-broker config (`bavartec_vernemq`). Written 2026-12-15 from a source review.
+Scope: this firmware (ESP8266), the app (`bavartec_stc_flutter`) and the broker
+configuration (`bavartec_vernemq`). State: December 2026.
 
-**This is an engineering assessment, not a conformity assessment.** Nothing here
-is a statement that the product complies with the Radio Equipment Directive.
-That is decided against the harmonised standards by you and, where required, a
-notified body. Things I could not verify are marked **(unverified)**.
+**This is an engineering assessment and not a declaration of conformity.** Whether the
+product may carry the CE mark is decided by the manufacturer (or whoever places it
+on the market under their own name) on the basis of the complete technical file.
+Points marked *(open)* are not solved, and points marked *(lab)* cannot be judged from
+the source code.
 
-## 1. Where this stands
+## 1. Which rules apply
 
-The RED Delegated Regulation (EU) 2022/30 (Art. 3(3)(d), (e), (f)) applies since
-1 August 2025. The EN 18031-1/-2/-3:2024 standards were cited in the Official
-Journal in January 2025 (Implementing Decision (EU) 2025/138) **with
-restrictions**. The restricted clauses, as secondary sources describe them, are
-default passwords, access control and secure updates. Those are the areas this
-product was weakest in. For restricted clauses the presumption of conformity does
-not apply; ask your test lab whether the product therefore needs a notified body
-(EN 18031-1 for network protection is the relevant part for an internet-connected
-device; -2 applies if you treat the MQTT account and usage data as personal data;
--3 concerns financial fraud and does not apply). Read the Decision itself on
-EUR-Lex before relying on my summary. **(unverified: current citation status, a
-2026 EUR-Lex entry suggests the Regulation is itself being replaced.)**
-
-The Cyber Resilience Act also applies to this product class: manufacturer
-vulnerability-reporting duties start 11 September 2026 and the main obligations
-(secure-by-default, update support period, SBOM) on 11 December 2027
-**(unverified: dates from memory, please check)**.
-
-**The platform is the biggest issue.** The controller uses an **ESP8266**. It has
-no secure boot, no flash encryption and no hardware key storage. Software cannot
-fix that, see section 4.
-
-## 2. Findings and what was done
-
-| # | Severity | Finding | Status |
-|---|---|---|---|
-| F1 | critical | Whole HTTP API unauthenticated: anyone on the LAN (or in range of the AP) could change setpoints, read config, reboot, trigger an update, set MQTT/Wi-Fi credentials | **Fixed in code** — STC-Auth v1, `docs/PROTOCOL.md` |
-| F2 | critical | Setup AP password identical on every device (`smart-thermo-control`), hard-coded in firmware **and** in the Android app | **Fixed** — AP off by default; `-DSTC_SETUP_AP` requires a per-device password at build time; dead app code removed |
-| F3 | critical | AWS admin private key `bavartec_vernemq/.ssh/key-ec2-admin.pem` is committed to git | **Open — you must act**, section 3 |
-| F4 | high | Broker topic isolation: only `auth_on_register` is hooked; no ACL visible in this repo | **Open — verify** with `tests/mqtt/acl_isolation`, section 3 |
-| F5 | high | Wi-Fi and MQTT passwords sent in cleartext to the device | **Fixed** — encrypted fields |
-| F6 | high | Wi-Fi/MQTT passwords stored in plaintext in app `SharedPreferences`; MQTT password written to the log | **Fixed** — Keystore/Keychain, existing installs migrate on first read; log removed |
-| F7 | high | Remote crash / reboot loop: `assert()` on attacker-controlled input (`/control` schedule length, calibration string, MQTT topic parsing) | **Fixed** — validation; `/control` is all-or-nothing; tested |
-| F8 | high | `urlEncode` did not percent-encode: a password containing `&`/`=`/`%` corrupted the request or injected fields | **Fixed** (app) |
-| F9 | medium | MQTT could be configured to a plaintext port; credentials then travel in the clear | **Fixed** — TLS ports only, except for a broker on the LAN (RFC 1918 / `.local`); firmware and app enforce the same rule. Devices already configured for plaintext to an internet host will stop connecting (log line explains) |
-| F10 | medium | SmartConfig copied SSID/password with `memcpy` and no terminator: a 32-byte SSID ran into the password field | **Fixed** for ≤ 31 bytes; a 32-byte SSID is truncated (stored layout has no room for the NUL, changing it would invalidate stored config of fielded devices) |
-| F11 | medium | `/debug/query` disclosed the Wi-Fi network name; Wi-Fi password echoed on the serial console by the `WIFI` command | **Fixed** |
-| F12 | medium | `eichSensor(UNKNOWN)` returned uninitialised stack values | **Fixed** (NaN) |
-| F13 | medium | Broker: unlimited message size, cluster listener on `0.0.0.0`, `$SYS` enabled, default Erlang cookie `vmq` | **Partly fixed** in `vernemq.conf`; the cookie needs a secret you set at deploy time |
-| F14 | medium | OTA authenticity relies on TLS to `www.bavartec.de` only; the image itself is not signed; `/update` was open to anyone | `/update` now authenticated. **Image signing open** — section 4 |
-| F15 | low | App `allowBackup` is already `false`; cleartext traffic still allowed for the LAN device (Android cannot scope it to an address range) | Documented in `network_security_config.xml` |
-
-## 3. Things only you can do
-
-### 3.1 Rotate the EC2 key (F3) — do this first
-
-The private key is in the git history of `bavartec_vernemq` (`d2031bf`, "Initial
-commit"). Anyone with a clone of that repository has it, so removing the file
-from the working tree achieves nothing. Order matters:
-
-1. Create a new key pair in AWS, install the new public key on the instance,
-   **remove the old one from `~/.ssh/authorized_keys`**, then delete the old key
-   pair in the AWS console. Check CloudTrail / `last` for use you do not
-   recognise.
-2. Only then clean the repository:
-   ```
-   git rm --cached .ssh/key-ec2-admin.pem
-   git commit -m "Stop tracking SSH key"
-   # optional, rewrites history and breaks every clone:
-   #   git filter-repo --path .ssh/key-ec2-admin.pem --invert-paths
-   ```
-   `.gitignore` already blocks `*.pem` in future. History rewriting is optional
-   once the key is dead; I did not do it because it is destructive.
-3. Treat anything that key could reach (the broker host, the Let's Encrypt keys in
-   `/etc/letsencrypt`, the user database behind `api.mqtt.bavartec.de`) as
-   exposed. Rotate the TLS key and the Erlang cookie, and consider a forced
-   reset of MQTT passwords.
-
-### 3.2 Check topic isolation (F4)
-
-`vernemq.conf` enables `vmq_webhooks` for `auth_on_register` only. Unless the backend
-at `api.mqtt.bavartec.de/auth` returns per-user `publish_acl` / `subscribe_acl`
-modifiers (its source is not in these repos, **unverified**), every registered user
-can subscribe to `#` and publish `user/<anyone>/device/<mac>/enabled`, i.e. read
-every customer's temperatures and switch other people's heating off. Run
-`tests/mqtt/acl_isolation USER_A PASS_A USER_B PASS_B` with two test accounts.
-If it fails, return ACLs from the auth hook (or enable `vmq_acl`) before
-anything else. The device accepts any setting that arrives on its own topic, so
-the broker ACL is the only barrier on that path.
-
-### 3.3 Decisions that change the product
-
-* **Rollout.** After the firmware update, every device is *unpaired* and
-  the old app no longer works. Each customer must update the app and long-press
-  the device button once. Plan the release and the support text for that; there is
-  no safe way to keep old apps working (that would re-open F1).
-* **Hardware.** See section 4.
-* **Wi-Fi provisioning.** See section 5.
-
-## 4. What software cannot fix on the ESP8266
-
-| Requirement area (EN 18031-1 topic) | Gap | What it needs |
-|---|---|---|
-| Secure storage of security parameters | Pairing key, Wi-Fi and MQTT passwords sit in plain flash; anyone with physical access (UART, desoldering) can read them. There is no key to encrypt them with that is not also in the flash. | Flash encryption with a key in eFuse — **ESP32-C3/-S3/-C6**, not ESP8266 |
-| Secure update mechanism | No secure boot: a modified image written by serial or by a compromised OTA server runs. Updates are authenticated by TLS only; no image signature, no rollback protection. | Secure Boot v2 + signed OTA on ESP32. On ESP8266, `Update.installSignature` (signed images) is available in the Arduino core and would be a worthwhile stopgap; I did not add it because I cannot build or flash here **(unverified API details)** |
-| Cryptographic key generation | Keys come from the ESP8266 RNG register, whitened with SHA-256. Espressif documents it as a true RNG only while the radio is on; entropy not validated. | ESP32 hardware RNG with documented entropy |
-| Secure communication | Application-layer authenticated/encrypted design instead of TLS, because the device cannot hold a per-device certificate. Telemetry other than passwords is readable on the LAN. | TLS 1.2+ on the local API with a per-device key, standard protocol on ESP32 |
-
-The only meaningful path to full conformity for these is an ESP32-family redesign.
-Until then the product is better protected than before, and the remaining gaps
-should be stated honestly in the technical documentation and risk assessment.
-
-## 5. Residual risks of the new design
-
-* **Pairing key crosses the LAN in cleartext once** (section "Pairing" of
-  `PROTOCOL.md`). Needs an attacker already on the LAN, sniffing during the 2-minute
-  window after a physical button press. Fix: X25519 key agreement.
-* **SmartConfig (ESP-Touch) still broadcasts the Wi-Fi password** over the air during
-  setup, obfuscated, not encrypted. This is the largest remaining exposure of
-  customer credentials. Fix: provision over a per-device-protected setup AP
-  (unique password on a label/QR, which also satisfies the "no universal default
-  password" requirement) or BLE on ESP32. That needs a production-line step
-  (printing a per-device code), so it is your decision.
-* **One key per device.** Pairing a second phone unpairs the first. The device
-  holds one key slot.
-* **Lockout is global**: someone on the LAN can keep the real app locked out. Nonce
-  slots (4) can also be exhausted by a flood. Both are denial of service, not
-  loss of control.
-* **Non-secret traffic is readable on the LAN**: temperatures, schedule, `macSTA`.
-* **MQTT-originated settings** are accepted for the device's own topic; the broker
-  ACL (F4) is the barrier.
-* **Serial console / physical access** can still set Wi-Fi credentials and sensor.
-  Physical access is outside the network-protection scope but not outside the
-  product's.
-* **Not code:** vulnerability disclosure contact and process, SBOM, security
-  support period, default-configuration documentation, user guidance on
-  pairing and updates, the technical file and risk assessment.
-
-## 6. Behaviour changes
-
-| Before | Now |
+| Rule | Applies here? |
 |---|---|
-| Any LAN client could call the API | Only a paired app, requests signed |
-| Button press (any length) = SmartConfig | Short press = SmartConfig (unchanged), **≥ 3 s = pairing window** |
-| Setup AP always on | Off (`-DSTC_SETUP_AP` + per-device password to enable) |
-| MQTT to any host/port | TLS only, except broker on the LAN |
-| `/control` applied valid fields and ignored bad ones | All or nothing; invalid values → `400` |
-| Setpoints accepted any number | −40…60 °C, slope 0.1…10 |
+| RED 2014/53/EU Art. 3(1)(a) safety, 3(1)(b) EMC, 3(2) radio spectrum | yes *(lab)*. Relay and mains wiring, emissions and the 2.4 GHz radio need test reports. The ESP8266 module's own report does not cover the finished device |
+| Delegated Regulation (EU) 2022/30, RED Art. 3(3)(d) network protection | yes, the device is connected to the internet. EN 18031-1 |
+| the same, Art. 3(3)(e) personal data | yes: account name, network name, presence patterns in the schedule. EN 18031-2 |
+| the same, Art. 3(3)(f) fraud | no, no money or monetary value is transferred. EN 18031-3 not needed |
+| Cyber Resilience Act (EU) 2024/2847 | yes. **The reporting duty for actively exploited vulnerabilities and severe incidents (Art. 14) has applied since 11 September 2026**, also to products sold earlier. Everything else from 11 December 2027 |
 
-Existing EEPROM layouts remain valid: `config.auth` was appended at the end.
+2022/30 applies to devices placed on the market from 1 August 2025. Regulation (EU)
+2026/339 repeals it on 11 December 2027, when the CRA takes over.
 
-## 7. Verification status
+EN 18031-1 and -2 are harmonised by Implementing Decision (EU) 2025/138 with
+restrictions. The two that matter are: the sections "rationale" and "guidance" give no
+presumption of conformity, and there is no presumption if the user may choose not to set
+or use a password. This product has no passwords for access. It uses key pairing
+that cannot be skipped. As I read it, the second restriction is therefore not
+triggered and the manufacturer's own assessment (module A) may be possible. Let the
+test lab confirm this before you rely on it. The restriction about secure updates
+is in EN 18031-**3** and does not concern this product. (An earlier version of this
+document said the opposite. That was wrong.)
 
-| What | How | Result |
+Sources: [2025/138, official text](https://www.boe.es/doue/2025/138/L00001-00004.pdf) ·
+[2026/339](https://eur-lex.europa.eu/eli/reg_del/2026/339/oj/eng) ·
+[TÜV Rheinland on 2026/339](https://www.tuv.com/regulations-and-standards/en/eu-commission-delegated-regulation-eu-2026-339-of-february-16-2026-repealing-delegated-regulation-eu-2022-30.html) ·
+[Commission on CRA reporting](https://digital-strategy.ec.europa.eu/en/policies/cra-reporting) ·
+[EN 18031-1](https://www.nek.no/wp-content/uploads/2025/02/nek-en-18031-1_2024_en_001.pdf) ·
+[EN 18031-2](https://www.nek.no/wp-content/uploads/2025/02/nek-en-18031-2_2024_en_001.pdf)
+
+## 2. EN 18031-1 and -2, requirement by requirement
+
+In my own words. The standard also demands a written justification for every
+decision; this table is a starting point for it.
+
+| Requirement | How it is met | State |
 |---|---|---|
-| SHA-256 / HMAC / keystream / field format | `tools/test_auth.cpp` against Python `hashlib`/`hmac` vectors | 130 checks pass |
-| Protocol state machine: replay, expiry, tamper, method/path binding, lockout, clock wrap | same | pass |
-| Real `auth.ino`, `web.ino`, `eeprom.ino` handlers behind a shimmed Arduino core | `tools/test_api.cpp` | 67 checks pass |
-| Mutation checks (disable MAC compare, bypass `authorize()`, drop pairing check, allow plaintext MQTT, non-atomic `/control`) | manual | each caught by at least one test |
-| Jumper wizard decision logic | `bavartec_stc_flutter/tools/dip_sim.py` | 0 wrong in 20 000 runs with a correct user |
-| **Not verified** | Arduino compile for the ESP8266 (no toolchain here), flashing, real radio, the Dart app (no Flutter SDK here: **it has not been compiled or run**), dependency resolution of `crypto` / `flutter_secure_storage` against your pinned old Flutter, `.local`/NSD behaviour, the ESP8266 core's HTTP parsing | needs a build on your machine |
+| ACM access control | Everything except three pairing endpoints needs a paired key (`web.ino`, `onSecure`) | done |
+| AUM authentication | 256-bit key per phone, created at the button. No default password, none to choose. Can be replaced and revoked. Brute force: 5 attempts, then lockout per address | done |
+| SUM secure updates | Images are signed (RSA-2048, SHA-256), checked before installation, fetched over TLS, installed automatically. Without a signing key the firmware is built with updates off | done in code; **you must create the key**, `RELEASE.md` |
+| SSM secure storage | Keys and passwords are in plain flash, because the ESP8266 cannot encrypt it. They can be read only by opening the device. The standard allows this where the environment restricts physical access, which is plausible for a box in a boiler room, but has to be argued | *(open)* justification; or ESP32 with flash encryption |
+| SCM secure communication | Local: ChaCha20-Poly1305 with one-time keys, both directions. Broker and updates: TLS 1.2 with certificate check. MQTT without TLS only to brokers on the local network | done |
+| RLM resilience | Malformed input is refused and never ends the program; watchdog; the original sensor is reconnected on failure. A flood of requests on the local network can still make the box unreachable | done, see residual risks |
+| NMM, TCM network monitoring, traffic control | Only for network equipment | not applicable |
+| CCK keys | 256-bit keys, X25519 (128-bit security), nothing preinstalled or shared. The random numbers come from the hardware generator while the radio runs, conditioned with SHA-256 | done; Espressif publishes no entropy assessment for the ESP8266 *(lab)* |
+| GEC-1 known vulnerabilities | Component list in `RELEASE.md`. **The Wi-Fi library of the ESP8266 is a closed binary from 2019**, so the 802.11 fragmentation flaws of 2021 (CVE-2020-24586 to -24588) are probably not fixed in it. They end below the encryption of STC2 and TLS | *(open)* assess and document |
+| GEC-2, -4 interfaces and services | Section 3 | done |
+| GEC-3 optional services | MQTT is off until an account is entered | done |
+| GEC-5 external interfaces | Serial console: refuses commands once a phone is paired. The boot loader on the same pins cannot be closed on an ESP8266 | same argument as SSM |
+| GEC-6 input validation | Every value is range-checked, `/control` is all or nothing, stored settings are checked at start | done, tested |
+| GEC-7 (Part 2) sensors | Measures the outdoor sensor only. No microphone, camera or location. The Wi-Fi scan runs only when the app asks for it | done |
+| CRY cryptography | X25519, HKDF, HMAC and SHA-256, ChaCha20-Poly1305, TLS 1.2, RSA-2048, all from BearSSL | done |
+| LGM (Part 2) event log | The last 32 security events with time, kept over restarts, shown in the app | done |
+| DLM (Part 2) deletion | Factory reset by button (10 s) or app erases everything the user entered. Account data on the server: see section 4 | done / *(open)* |
+| UNM (Part 2) user notification | The app points out new events in the log | done; notices about changed privacy terms are yours |
 
-Run the host tests: `bash tools/run_tests.sh`.
+## 3. Interfaces (GEC-4)
+
+| Interface | When | Protection |
+|---|---|---|
+| TCP 80, `GET /pair/status`, `GET /auth/nonce` | always | none, no confidential content |
+| TCP 80, `POST /pair/begin` | 2 minutes after holding the button for 3 s | the button |
+| TCP 80, everything else | always | STC2 |
+| UDP 5353, mDNS name `smart-thermo-control` | on the Wi-Fi | none |
+| Open access point `STC-Setup-XXYY` | after the button, at most 5 minutes, only if there is no Wi-Fi connection | the button; content protected by STC2 |
+| Out: TLS to the MQTT broker | if configured | TLS 1.2, certificate check, password |
+| Out: HTTPS to `www.bavartec.de` | at start, then weekly | TLS 1.2, certificate check, signature |
+| Out: NTP to `pool.ntp.org`, `time.nist.gov` | on the Wi-Fi | none, see residual risks |
+| Serial console 115200 baud, inside the housing | always | read-only once paired |
+
+## 4. What only you can do
+
+1. **Replace the EC2 key.** `bavartec_vernemq/.ssh/key-ec2-admin.pem` is in the git history of a
+   public repository. Create a new key pair, install it, remove the old public key from
+   `authorized_keys`, delete the pair in AWS, check CloudTrail and `last`. Treat everything on
+   that server as exposed: TLS key, Erlang cookie, user database. Deleting the
+   file from git changes nothing, because copies exist.
+2. **Deploy the broker ACL and test it.** `bavartec_vernemq/mqtt/vmq.acl` restricts every user to
+   `user/<name>/#`. Then run `tests/mqtt/acl_isolation` with two test accounts. Without an ACL a
+   user could read other people's temperatures and switch their heating.
+3. **Update the broker.** VerneMQ 1.9.2 is from 2019; current is 2.2.
+4. **Create the update signing key** and keep it offline (`RELEASE.md`).
+5. **Set up vulnerability handling**: a contact address, someone who can report to the authorities
+   within 24 hours (CRA Art. 14), a stated support period.
+6. **Privacy**: privacy notice, a way to delete the account on `api.mqtt.bavartec.de`.
+7. **Technical file**: risk assessment, justifications for section 2, manual, test reports for
+   Art. 3(1) and 3(2), EU declaration of conformity.
+
+If you only resell the device, the manufacturer has to do most of this. If you sell it
+with your own firmware, you are probably the manufacturer in the sense of both laws. Ask
+your lab or a lawyer.
+
+## 5. Residual risks
+
+* **Active attacker during pairing.** The access point is open and the key exchange is not
+  authenticated. Somebody within radio range who acts in exactly those 2 minutes can pretend
+  to be the box, or pair with it first. Recorded traffic is useless to them. The app shows the
+  number of paired phones and the log, so that an extra pairing is visible. A code printed on
+  each device would close this gap, but needs a production step.
+* **Physical access** gives everything: the button pairs, the flash can be read. Factory-reset
+  the box before you pass it on.
+* **NTP is not authenticated.** A wrong time shifts the schedule and could make an
+  expired certificate acceptable.
+* **Flooding** the box from the local network makes it unreachable. Heating control goes on.
+* **An older signed image** is accepted as an update (no rollback protection), but only from
+  the update server.
+* **Nobody is asked before an update.** It restarts the box, for a few seconds the original
+  sensor is connected.
+
+## 6. Findings of the review
+
+| | Finding | State |
+|---|---|---|
+| critical | HTTP API without any authentication | fixed, STC2 |
+| critical | Same access point password on every device | fixed, access point only on request, no password |
+| critical | EC2 private key in a public repository | **open, section 4** |
+| critical | SmartConfig broadcast the Wi-Fi password to everybody in range | fixed, removed |
+| high | Update images were not signed | fixed |
+| high | Broker without visible topic ACL | ACL prepared, **deployment open** |
+| high | Schedule ran in UTC with the week starting on Sunday, the app shows Monday and local time | fixed |
+| high | Schedule never ran on devices without MQTT, because the clock was not set | fixed |
+| high | Remote crash by a bad schedule, calibration text or MQTT topic | fixed |
+| high | Stack overflow in the reply of `/config/input` with an extreme reading | fixed |
+| medium | Missing sensor was not noticed, the limit was unreachable | fixed |
+| medium | Impossible sensor value (NaN) was treated as good and drove the output | fixed |
+| medium | Settings read behind the array while the clock was not set | fixed |
+| medium | After a failed update the next attempt came only a week later | fixed |
+| medium | MQTT buffer too small for a long user name, retained messages fetched every minute | fixed |
+| medium | A long button press was lost while a server did not answer | fixed |
+| medium | Wi-Fi password in the serial log, in app storage and in `/debug/query` | fixed |
+| low | Erlang cookie `vmq`, cluster port open, `$SYS` readable | configuration prepared, **cookie open** |
+
+## 7. How it was checked
+
+`bash tools/run_tests.sh` runs the unmodified sketch as a Linux program and talks to it
+over real sockets with an independent client: 27 scenarios including first setup, upgrade from the
+2019 settings, replay, tampering, lockout, absurd sensor readings, a dead broker and
+both ways of factory reset. The primitives are checked against the vectors of RFC 7748,
+5869 and 8439. The firmware compiles with ESP8266 core 3.1.2.
+
+**Not checked: anything on real hardware.** That includes the radio, switching between access
+point and Wi-Fi, memory use over days, the duration of a pairing, and an update over
+the air.

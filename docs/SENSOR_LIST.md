@@ -12,7 +12,8 @@ coefficients (not measured, not manufacturer tables).
 | PTC (Pt, Ni, KTY) | `R(T) = R0 + β · (T − T0)` (linear) | β in **Ω/K** | R0 at T0 = 0 °C (Pt, Ni) or 25 °C (KTY) |
 
 Both are two-parameter models. Real Pt/Ni/KTY sensors curve slightly; the
-"Eich" (calibrate) function in the app re-fits `beta` from a measured point.
+firmware can re-fit the curve to measured points (parameter `eich`, see
+[PROTOCOL.md](PROTOCOL.md)). The app does not offer this yet.
 
 ## DIP switch (input) positions
 

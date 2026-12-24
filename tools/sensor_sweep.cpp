@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+using std::isfinite;
 typedef bool boolean;
 typedef const char __FlashStringHelper;
 #define F(x) (x)

@@ -22,7 +22,8 @@ the app. The values below come from `thermistor.ino`.
 | PTC (Pt, Ni, KTY) | `R(T) = R0 + β · (T − T0)` (linear) | β in **Ω/K** | R0 at T0 = 0 °C (Pt, Ni) or 25 °C (KTY) |
 
 Both are two-parameter models. Real Pt/Ni/KTY sensors curve slightly; the
-"Eich" (calibrate) function in the app re-fits `beta` from a measured point.
+firmware can re-fit the curve to measured points (parameter `eich`, see
+[docs/PROTOCOL.md](docs/PROTOCOL.md)). The app does not offer this yet.
 
 ### DIP switch (input) positions
 
@@ -64,19 +65,27 @@ Simulated temperature ranges per sensor, and which four types do not cover
 -30 ... +40 degC, are in [docs/SENSOR_SIMULATION.md](docs/SENSOR_SIMULATION.md).
 Special cases (QAC31, KTY2K) are in [docs/SENSOR_LIST.md](docs/SENSOR_LIST.md).
 
+## Setup and button
+
+| Button | |
+|---|---|
+| hold 3 s (LED flashes fast) | A phone can pair for 2 minutes. If the box is not on a Wi-Fi network it also opens the access point `STC-Setup-XXYY`, over which the app sends the Wi-Fi credentials |
+| hold 10 s | Factory reset: deletes all phones, passwords and settings |
+
+LED: steady = connected, slow = connecting, fast = pairing, off = no Wi-Fi.
+
 ## Security
 
-Local configuration needs pairing: hold the device button for 3 s, then pair
-from the app within 2 minutes. Requests are HMAC-signed and secrets are encrypted
-([docs/PROTOCOL.md](docs/PROTOCOL.md)). Findings, open items and RED status are in
-[docs/SECURITY.md](docs/SECURITY.md). The ESP8266 has no secure boot or flash
-encryption, so this firmware does not by itself make the product RED compliant.
+Every phone gets its own key when it pairs; all calls and replies are encrypted and
+authenticated ([docs/PROTOCOL.md](docs/PROTOCOL.md)). Updates are accepted only with a valid
+signature. The assessment against the Radio Equipment Directive (EN 18031), with the
+open points, is in [docs/SECURITY.md](docs/SECURITY.md).
 
-## Tests
+## Build and test
 
-Host tests for the crypto, protocol and request handlers (no hardware needed):
+[docs/RELEASE.md](docs/RELEASE.md) describes building, signing and releasing.
 
     bash tools/run_tests.sh
 
-The security changes (pairing, signed requests) were tested on the host only. Build
-the firmware with the Arduino ESP8266 core and test on hardware before release.
+runs the real sketch as a Linux program and tests it over the network. It has not been
+tested on hardware yet; do that before a release (checklist in RELEASE.md).

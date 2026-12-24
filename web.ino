@@ -2,9 +2,10 @@
 
 ESP8266WebServer server(80);
 
-// Registers a handler that only runs for correctly signed requests.
+// Registers a handler that only runs for calls from a paired app. It must answer
+// with reply() exactly once.
 void onSecure(const char* uri, void (*handler)()) {
-  server.on(uri, [handler]() {
+  server.on(uri, HTTP_POST, [handler]() {
     if (authorize()) {
       handler();
       authBody = "";
@@ -22,10 +23,14 @@ void setupServer() {
   onSecure("/control", handleControl);
   onSecure("/debug/listen", handleListen);
   onSecure("/debug/query", handleQuery);
+  onSecure("/factory-reset", handleFactoryReset);
+  onSecure("/log", handleLog);
+  onSecure("/pair/forget", handlePairForget);
   onSecure("/restart", handleRestart);
   onSecure("/update", handleUpdate);
+  onSecure("/wifi/scan", handleWifiScan);
+  onSecure("/wifi/status", handleWifiStatus);
 
-  server.on("/generate_204", handleGenerate204);
   server.begin();
 }
 
@@ -38,10 +43,6 @@ void flushServer() {
   schedule(true);
 }
 
-void handleGenerate204() {
-  server.send(204);
-}
-
 void handleConfigInput() {
   const String typeArg = authArg("type");
 
@@ -49,11 +50,16 @@ void handleConfigInput() {
     String text = "type=";
     text += inputTypeName(INPUT_TYPE::P10);
 
-    server.send(200, "text/plain", text.c_str());
+    reply(200, text);
     return;
   }
 
   const INPUT_TYPE type = inputTypeByName(typeArg.c_str());
+
+  if (type == INPUT_TYPE::UNKNOWN) {
+    handleBadRequest();
+    return;
+  }
 
   const boolean relayChanged = setActive(true);
 
@@ -65,7 +71,7 @@ void handleConfigInput() {
   }
 
   String text = "value=";
-  text += to_string(resistance, 10, "%.2f");
+  text += to_string(resistance, "%.2f");
   text += "&type=";
   text += inputTypeName(configInput(type, resistance));
 
@@ -75,14 +81,19 @@ void handleConfigInput() {
     text += "&";
     text += sensorName(sensor);
     text += "=";
-    text += to_string(temperature, 7, "%.2f");
+    text += to_string(temperature, "%.2f");
   }
 
-  server.send(200, "text/plain", text.c_str());
+  reply(200, text);
 }
 
 void handleBadRequest() {
-  server.send(400, "text/plain", "invalid");
+  reply(400, F("invalid"));
+}
+
+// Secret field of the call. Unlike authArg() the copy can be erased.
+boolean authSecret(const char* name, char* out, const size_t size) {
+  return stc::formGet(authBody.c_str(), name, out, size);
 }
 
 void handleConfigMQTT() {
@@ -90,29 +101,30 @@ void handleConfigMQTT() {
   const String portArg = authArg("port");
   const String userArg = authArg("user");
 
-  char pass[stc::SECRET_MAX + 1];
+  char pass[sizeof(config.mqtt.pass)];
   const boolean hasPass = authSecret("pass", pass, sizeof(pass));
 
-  // no fields at all: forget the broker (app "reset")
-  const boolean reset = serverArg.length() == 0 && portArg.length() == 0 && userArg.length() == 0 && !hasPass;
-
-  if (!reset) {
+  // an empty form means: forget the broker and the account
+  if (authBody.length() == 0) {
+    pass[0] = '\0';
+  } else {
     const long port = portArg.toInt();
 
-    if (!hasPass || !validHostname(serverArg) || port < 1 || port > 65535 || userArg.length() >= sizeof(config.mqtt.user) || !mqttTransportAllowed(serverArg, static_cast<uint16_t>(port))) {
+    if (!hasPass || !validHostname(serverArg) || port < 1 || port > 65535 || userArg.length() == 0 || userArg.length() >= sizeof(config.mqtt.user)
+        || strpbrk(userArg.c_str(), "/+#") || !mqttTransportAllowed(serverArg, static_cast<uint16_t>(port))) {
       stc::wipe(pass, sizeof(pass));
       handleBadRequest();
       return;
     }
-  } else {
-    pass[0] = '\0';
   }
 
-  config.mqtt = MQTTConfig(serverArg, portArg, userArg, String(pass));
+  config.mqtt = MQTTConfig(serverArg, portArg, userArg, "");
+  strlcpy(config.mqtt.pass, pass, sizeof(config.mqtt.pass));
   stc::wipe(pass, sizeof(pass));
+  logEvent(EVENT::MQTT_CHANGED, 0);
   save();
 
-  server.send(204);
+  reply(204);
   flushServer();
 
   resetMQTT();
@@ -125,6 +137,13 @@ void handleConfigSensor() {
   // work on copies: the live config must not change if the input is malformed
   const SENSOR sensor = sensorByName(sensorArg.c_str());
   Eich eich = eichSensor(sensor);
+
+  if (sensor == SENSOR::UNKNOWN && !sensorArg.equals("UNKNOWN")) {
+    handleBadRequest();
+    return;
+  }
+
+  const double nominal = eich.beta;
 
   double acc = eich.beta;
   double count = 1;
@@ -160,37 +179,141 @@ void handleConfigSensor() {
   }
 
   eich.beta = acc / count;
+
+  // measuring points that turn the characteristic curve upside down are typing errors
+  if (sensor != SENSOR::UNKNOWN && !inRange(eich.beta / nominal, 0.5, 2)) {
+    handleBadRequest();
+    return;
+  }
+
   config.sensor = sensor;
   config.eich = eich;
+  logEvent(EVENT::SENSOR_CHANGED, static_cast<uint8_t>(sensor));
   save();
 
   checkSoon = true;
-
-  const String text = inputTypeName(typeInput(config.sensor));
-  server.send(200, "text/plain", text.c_str());
+  reply(200, inputTypeName(typeInput(config.sensor)));
 }
 
 void handleConfigWifi() {
   const String ssidArg = authArg("ssid");
 
-  char pass[stc::SECRET_MAX + 1];
+  char pass[sizeof(config.wifi.pass)];
   const boolean hasPass = authSecret("pass", pass, sizeof(pass));
 
-  // ssid[32] and pass[64] in the stored layout must keep their terminating NUL
-  if (ssidArg.length() == 0 || ssidArg.length() >= sizeof(config.wifi.ssid) || !hasPass || strlen(pass) >= sizeof(config.wifi.pass)) {
+  // ssid[32] in the stored layout must keep its terminating NUL
+  if (ssidArg.length() == 0 || ssidArg.length() >= sizeof(config.wifi.ssid) || !hasPass) {
     stc::wipe(pass, sizeof(pass));
     handleBadRequest();
     return;
   }
 
-  config.wifi = WifiConfig(ssidArg, String(pass));
+  config.wifi = WifiConfig(ssidArg, "");
+  strlcpy(config.wifi.pass, pass, sizeof(config.wifi.pass));
   stc::wipe(pass, sizeof(pass));
+  logEvent(EVENT::WIFI_CHANGED, 0);
   save();
 
-  server.send(204);
+  reply(204);
   flushServer();
 
   resetWifi();
+}
+
+void handleWifiStatus() {
+  String text = F("state=");
+  text += wifiState();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    text += F("&ip=");
+    text += WiFi.localIP().toString();
+  }
+
+  reply(200, text);
+}
+
+// Percent-encodes a value for a form.
+String formEncode(const String &value) {
+  String out;
+
+  for (size_t i = 0; i < value.length(); i++) {
+    const char c = value.charAt(i);
+
+    if (isalnum(c) || c == '-' || c == '_' || c == '.') {
+      out += c;
+    } else {
+      char hex[4];
+      snprintf(hex, sizeof(hex), "%%%02X", static_cast<uint8_t>(c));
+      out += hex;
+    }
+  }
+
+  return out;
+}
+
+// The networks the device itself can see, so that the app needs no location
+// permission. The first call starts the scan, later ones return
+// "n=<count>&s0=<ssid>&r0=<dBm>&e0=<0|1>&s1=..."
+void handleWifiScan() {
+  const int count = WiFi.scanComplete();
+
+  if (count == WIFI_SCAN_FAILED) {
+    WiFi.scanNetworks(true);
+  }
+
+  if (count < 0) {
+    reply(200, F("state=scanning"));
+    return;
+  }
+
+  const int shown = min(count, 24);
+  String text = F("n=");
+  text += shown;
+
+  for (int i = 0; i < shown; i++) {
+    text += "&s";
+    text += i;
+    text += '=';
+    text += formEncode(WiFi.SSID(i));
+    text += "&r";
+    text += i;
+    text += '=';
+    text += WiFi.RSSI(i);
+    text += "&e";
+    text += i;
+    text += '=';
+    text += WiFi.encryptionType(i) == ENC_TYPE_NONE ? "0" : "1";
+  }
+
+  WiFi.scanDelete();
+  reply(200, text);
+}
+
+void handlePairForget() {
+  // all=1: every other phone too, for a lost one
+  if (authArg("all").equals("1")) {
+    memset(&config.auth, 0, sizeof(config.auth));
+  } else {
+    config.auth.used &= ~(1 << authSlot);
+    memset(config.auth.key[authSlot], 0, sizeof(config.auth.key[authSlot]));
+  }
+
+  storeAuth();
+  logEvent(EVENT::UNPAIRED, authSlot);
+  save();
+
+  reply(204); // the key for this reply was derived when the call came in
+}
+
+void handleFactoryReset() {
+  reply(204);
+  flushServer();
+
+  factoryReset();
+}
+
+void handleLog() {
+  reply(200, logText());
 }
 
 boolean controlRejected = false;
@@ -211,37 +334,38 @@ void handleControl() {
 
   if (controlRejected) {
     config = backup;
+    applyTimeZone();
     handleBadRequest();
     return;
   }
 
   checkSoon = true;
   save();
-  server.send(204);
+  reply(204);
 }
 
 void handleListen() {
   checkSoon = true;
 
   String text = "sensorReading=";
-  text += to_string(sensorReading, 7, "%.4f");
+  text += to_string(sensorReading, "%.4f");
   text += "&sensorVoltage=";
-  text += to_string(sensorVoltage, 6, "%.3f");
+  text += to_string(sensorVoltage, "%.3f");
   text += "&sensorResistance=";
-  text += to_string(sensorResistance, 10, "%.2f");
+  text += to_string(sensorResistance, "%.2f");
   text += "&sensorTemperature=";
-  text += to_string(sensorTemperature, 7, "%.2f");
+  text += to_string(sensorTemperature, "%.2f");
   text += "&controlTemperature=";
-  text += to_string(controlTemperature, 7, "%.2f");
+  text += to_string(controlTemperature, "%.2f");
   text += "&controlResistance=";
-  text += to_string(controlResistance, 10, "%.2f");
+  text += to_string(controlResistance, "%.2f");
   text += "&controlFrequency1=";
-  text += to_string(controlFrequency1, 7, "%.4f");
+  text += to_string(controlFrequency1, "%.4f");
   text += "&controlFrequency2=";
-  text += to_string(controlFrequency2, 7, "%.4f");
+  text += to_string(controlFrequency2, "%.4f");
   text += "&controlFrequency3=";
-  text += to_string(controlFrequency3, 7, "%.4f");
-  server.send(200, "text/plain", text.c_str());
+  text += to_string(controlFrequency3, "%.4f");
+  reply(200, text);
 }
 
 void handleQuery() {
@@ -254,38 +378,47 @@ void handleQuery() {
   text += "&version-data=";
   text += VERSION_DATA;
   text += "&adccal.slope=";
-  text += to_string(config.adccal.slope, 7, "%.4f");
+  text += to_string(config.adccal.slope, "%.4f");
   text += "&adccal.offset=";
-  text += to_string(config.adccal.offset, 8, "%.4f");
+  text += to_string(config.adccal.offset, "%.4f");
   text += "&sensor=";
   text += sensorName(config.sensor);
   text += "&enabled=";
   text += config.enabled ? "true" : "false";
   text += "&noControlValue=";
-  text += to_string(config.noControlValue, 7, "%.2f");
+  text += to_string(config.noControlValue, "%.2f");
   text += "&controlValue=";
-  text += to_string(config.controlValue, 7, "%.2f");
+  text += to_string(config.controlValue, "%.2f");
   text += "&nightValue=";
-  text += to_string(config.nightValue, 7, "%.2f");
+  text += to_string(config.nightValue, "%.2f");
   text += "&slope=";
-  text += to_string(config.slope, 5, "%.2f");
+  text += to_string(config.slope, "%.2f");
+  text += "&tz=";
+  text += formEncode(config.tz);
+  text += "&pairs=";
+  text += __builtin_popcount(config.auth.used);
   text += "&mqtt.server=";
   text += config.mqtt.server;
   text += "&mqtt.port=";
   text += config.mqtt.port;
   text += "&mqtt.user=";
-  text += config.mqtt.user;
-  server.send(200, "text/plain", text.c_str());
+  text += formEncode(config.mqtt.user);
+  reply(200, text);
 }
 
 void handleRestart() {
-  server.send(204);
+  reply(204);
   flushServer();
 
   ESP.restart();
 }
 
 void handleUpdate() {
+  if (!otaEnabled) {
+    reply(501, F("updates disabled in this build"));
+    return;
+  }
+
   updateSoon = true;
-  server.send(204);
+  reply(204);
 }

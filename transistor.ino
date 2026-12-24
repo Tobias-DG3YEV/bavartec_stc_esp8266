@@ -153,6 +153,13 @@ double newton(const double x0, const double y0, double (*function)(const double 
 }
 
 CONTROL_STATUS control(const double resistance, double &freq1, double &freq2, double &freq3, const SENSOR &sensor) {
+  // A shorted or implausible sensor gives NaN. Every comparison with NaN is false,
+  // which used to end in "GOOD" with a garbage duty cycle on the PTC ladder.
+  if (!(resistance > 0) || !isfinite(resistance)) {
+    freq1 = freq2 = freq3 = 0;
+    return CONTROL_STATUS::ERROR;
+  }
+
   switch (typeOutput(sensor)) {
     case OUTPUT_TYPE::NTC:
       return control_ntc(resistance, freq1, freq2, freq3);
@@ -161,6 +168,7 @@ CONTROL_STATUS control(const double resistance, double &freq1, double &freq2, do
       return control_ptc(resistance, freq1, freq2, freq3);
   }
 
+  freq1 = freq2 = freq3 = 0;
   return CONTROL_STATUS::ERROR;
 }
 

@@ -3,41 +3,37 @@
 #include <FS.h>
 
 BearSSL::CertStore certStore;
-unsigned int numCerts;
+int numCerts = 0;
 
 // heavy object, pre-allocate
 BearSSL::WiFiClientSecure wifiClientSecure;
 
-// Set time via NTP, as required for x.509 validation
-boolean setClock() {
-  configTime(0, 0, "pool.ntp.org", "time.nist.gov"); // UTC
+// 2025-01-01; anything earlier means NTP has not answered yet
+constexpr time_t CLOCK_VALID = 1735689600;
 
-  Serial.print(F("Waiting for NTP time sync: "));
-  time_t now = time(nullptr);
-  unsigned int tries = 0;
+void applyTimeZone() {
+  setenv("TZ", config.tz, 1);
+  tzset();
+}
 
-  while (now < 8 * 3600 * 2) {
-    if (tries >= 10 * 2) {
-      Serial.println(F("Timeout"));
-      return clockSet;
-    }
+void setupClock() {
+  configTime(config.tz, "pool.ntp.org", "time.nist.gov");
+}
 
-    delay(500);
-    Serial.print(F("."));
-    now = time(nullptr);
-    tries++;
+// SNTP runs in the background, so nothing ever waits for the network here. The
+// schedule and X.509 validation both need the clock.
+void loopClock() {
+  if (!clockSet && time(nullptr) >= CLOCK_VALID) {
+    clockSet = true;
+    const time_t now = time(nullptr);
+    Serial.print(F("clock set: "));
+    Serial.print(ctime(&now));
   }
-
-  tm timeinfo;
-  gmtime_r(&now, &timeinfo);
-
-  Serial.println();
-  Serial.print(F("Current time: "));
-  Serial.print(asctime(&timeinfo));
-  return clockSet = true;
 }
 
 void setupCert() {
+  setupClock();
+
   SPIFFS.begin();
 
   numCerts = certStore.initCertStore(SPIFFS, PSTR("/certs.idx"), PSTR("/certs.ar"));

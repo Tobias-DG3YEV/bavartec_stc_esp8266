@@ -3,3 +3,5 @@
 data/
 *.key
 __pycache__/
+*.pem
+*.signed

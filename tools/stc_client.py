@@ -1,94 +1,161 @@
 #!/usr/bin/env python3
-"""Reference client for STC-Auth v1 (see ../docs/PROTOCOL.md).
+"""Reference client for the STC2 protocol (docs/PROTOCOL.md).
 
-Independent of the firmware implementation: tools/gen_vectors.py uses it to
-produce the test vectors the C++ code is checked against, and the Dart client
-in the app is a port of these few functions.
+Written against the `cryptography` package, so it shares no code with the
+firmware (BearSSL) or the app (Dart). Besides being documentation it drives the
+end-to-end tests in test_device.py.
 
-Usage against a real device:
-  stc_client.py HOST pair  [--key-file F]     (long-press the device button first)
-  stc_client.py HOST get   /debug/query
-  stc_client.py HOST post  /control enabled=true
-  stc_client.py HOST post  /config/mqtt server=mqtt.example.org port=8883 user=u --secret pass=hunter2
+  stc_client.py HOST pair                      hold the device button for 3 s first
+  stc_client.py HOST call /debug/query
+  stc_client.py HOST call /control enabled=true controlValue=294.15
+  stc_client.py HOST call /config/mqtt server=mqtt.example.org port=8883 user=u pass=-
+                                               "-" asks for the value on the terminal
 """
-import argparse, hashlib, hmac, os, struct, sys, urllib.parse, urllib.request
+import argparse, getpass, hashlib, hmac, http.client, json, os, sys, time, urllib.parse
 
-FIELD_LEN = 64  # bytes of ciphertext for a secret field
-
-
-def derive(key: bytes):
-    return (hmac.new(key, b"stc-mac-v1", hashlib.sha256).digest(),
-            hmac.new(key, b"stc-enc-v1", hashlib.sha256).digest())
-
-
-def sign(kmac: bytes, nonce: str, method: str, uri: str, body: bytes) -> str:
-    msg = f"{nonce}\n{method}\n{uri}\n".encode() + body
-    return hmac.new(kmac, msg, hashlib.sha256).hexdigest()
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
-def keystream(kenc: bytes, nonce: str, label: str, n: int) -> bytes:
-    out = b""
-    for i in range((n + 31) // 32):
-        out += hmac.new(kenc, nonce.encode() + label.encode() + struct.pack(">I", i), hashlib.sha256).digest()
-    return out[:n]
+class ProtocolError(Exception):
+    pass
 
 
-def encrypt_field(kenc: bytes, nonce: str, label: str, secret: bytes) -> str:
-    if len(secret) > FIELD_LEN - 1:
-        raise ValueError("secret too long")
-    pt = bytes([len(secret)]) + secret + bytes(FIELD_LEN - 1 - len(secret))
-    ks = keystream(kenc, nonce, label, FIELD_LEN)
-    return bytes(a ^ b for a, b in zip(pt, ks)).hex()
+def hkdf(ikm, salt, info, n):
+    return HKDF(algorithm=SHA256(), length=n, salt=salt, info=info).derive(ikm)
 
 
-def authorization(kmac: bytes, nonce: str, method: str, uri: str, body: bytes) -> str:
-    return f"STC n={nonce},m={sign(kmac, nonce, method, uri, body)}"
+def public(private):
+    return private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
-# ---------------------------------------------------------------- real device
-
-def _http(host, method, path, body=b"", headers=None):
-    req = urllib.request.Request(f"http://{host}{path}", data=body if method == "POST" else None,
-                                 method=method, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return r.status, r.read().decode()
+def pair_key(private, peer, pub_app, pub_dev):
+    """-> (K, confirm); works for either side."""
+    key = hkdf(private.exchange(X25519PublicKey.from_public_bytes(peer)), None, b"stc2-pair" + pub_app + pub_dev, 32)
+    return key, hmac.new(key, b"stc2-confirm", hashlib.sha256).digest()
 
 
-def call(host, key, method, path, fields, secrets):
-    kmac, kenc = derive(key)
-    _, text = _http(host, "GET", "/auth/nonce")
-    nonce = urllib.parse.parse_qs(text)["n"][0]
-    pairs = list(fields.items()) + [(k, "e" + encrypt_field(kenc, nonce, k, v.encode())) for k, v in secrets.items()]
-    body = urllib.parse.urlencode(pairs, quote_via=urllib.parse.quote).encode() if method == "POST" else b""
-    hdr = {"Authorization": authorization(kmac, nonce, method, path, body), "Content-Type": "text/plain"}
-    return _http(host, method, path, body, hdr)
+def message_key(key, n, c, info):
+    okm = hkdf(key, n + c, info, 44)
+    return ChaCha20Poly1305(okm[:32]), okm[32:]
+
+
+def seal_request(key, slot, n, c, path, form):
+    """-> (Authorization header, body)"""
+    aead, iv = message_key(key, n, c, b"stc2-req")
+    return f"STC2 k={slot},n={n.hex()},c={c.hex()}", aead.encrypt(iv, form, f"POST {path}".encode()).hex()
+
+
+def open_response(key, n, c, body):
+    """-> (status, text)"""
+    status, _, sealed = body.partition(":")
+    aead, iv = message_key(key, n, c, b"stc2-res")
+
+    try:
+        return int(status), aead.decrypt(iv, bytes.fromhex(sealed), status.encode()).decode()
+    except (InvalidTag, ValueError) as e:
+        raise ProtocolError("the reply is not authentic") from e
+
+
+def form(fields):
+    return urllib.parse.urlencode(fields, quote_via=urllib.parse.quote)
+
+
+class Client:
+    def __init__(self, host, slot=None, key=None):
+        self.host, self.slot, self.key = host, slot, key
+
+    def http(self, method, path, body=None, headers=None):
+        """One plain HTTP request -> (status, text)"""
+        c = http.client.HTTPConnection(self.host, timeout=10)
+
+        try:
+            c.request(method, path, body, {"Content-Type": "text/plain", **(headers or {})})
+            r = c.getresponse()
+            return r.status, r.read().decode()
+        finally:
+            c.close()
+
+    def pair(self):
+        private = X25519PrivateKey.generate()
+        pub_app = public(private)
+        status, text = self.http("POST", "/pair/begin", form({"pub": pub_app.hex()}))
+
+        if status != 200:
+            raise ProtocolError(f"pairing refused: {status} {text}")
+
+        reply = dict(urllib.parse.parse_qsl(text))
+        pub_dev = bytes.fromhex(reply["pub"])
+        key, confirm = pair_key(private, pub_dev, pub_app, pub_dev)
+
+        if not hmac.compare_digest(confirm, bytes.fromhex(reply["confirm"])):
+            raise ProtocolError("pairing: wrong confirmation")
+
+        self.slot, self.key = int(reply["k"]), key
+
+    def nonce(self):
+        status, text = self.http("GET", "/auth/nonce")
+
+        if status != 200:
+            raise ProtocolError(f"{status} {text}")
+
+        return bytes.fromhex(dict(urllib.parse.parse_qsl(text))["n"])
+
+    def call(self, path, fields=()):
+        """One encrypted call -> (status, text)"""
+        for _ in range(12):
+            n, c = self.nonce(), os.urandom(16)
+            header, body = seal_request(self.key, self.slot, n, c, path, form(fields).encode())
+            status, text = self.http("POST", path, body, {"Authorization": header})
+
+            if (status, text) != (429, "busy"):  # more than 32 calls within 10 s
+                break
+
+            time.sleep(1)
+
+        if status != 200:
+            raise ProtocolError(f"{status} {text}")
+
+        return open_response(self.key, n, c, text)
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("host")
-    ap.add_argument("cmd", choices=["pair", "get", "post"])
+    ap.add_argument("cmd", choices=["pair", "call"])
     ap.add_argument("path", nargs="?")
     ap.add_argument("fields", nargs="*", help="name=value")
-    ap.add_argument("--secret", action="append", default=[], help="name=value, sent encrypted")
-    ap.add_argument("--key-file", default=os.path.expanduser("~/.config/stc/key"))
+    ap.add_argument("--key-file", default=os.path.expanduser("~/.config/stc/key.json"))
     a = ap.parse_args()
 
     if a.cmd == "pair":
-        _, text = _http(a.host, "POST", "/pair/begin")
-        key = bytes.fromhex(urllib.parse.parse_qs(text)["key"][0])
-        os.makedirs(os.path.dirname(a.key_file), exist_ok=True)
+        client = Client(a.host)
+        client.pair()
+        os.makedirs(os.path.dirname(os.path.abspath(a.key_file)), exist_ok=True)
         fd = os.open(a.key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(key.hex().encode())
-        print("paired; key stored in", a.key_file)
-        return
 
-    key = bytes.fromhex(open(a.key_file).read().strip())
-    kv = lambda items: dict(i.split("=", 1) for i in items)
-    status, text = call(a.host, key, "GET" if a.cmd == "get" else "POST", a.path, kv(a.fields), kv(a.secret))
+        with os.fdopen(fd, "w") as f:
+            json.dump({"slot": client.slot, "key": client.key.hex()}, f)
+
+        print("paired; key stored in", a.key_file)
+        return 0
+
+    with open(a.key_file) as f:
+        stored = json.load(f)
+
+    fields = [f.split("=", 1) for f in a.fields]
+    fields = [(k, getpass.getpass(f"{k}: ") if v == "-" else v) for k, v in fields]
+    status, text = Client(a.host, stored["slot"], bytes.fromhex(stored["key"])).call(a.path, fields)
     print(status, text)
+    return 0 if status < 300 else 1
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except ProtocolError as e:
+        sys.exit(str(e))

@@ -17,9 +17,11 @@ void loopSerial() {
       continue;
     }
 
-    serialBuffer[serialPointer] = c;
-    serialPointer++;
-    serialPointer %= sizeof(serialBuffer);
+    // an overlong line is cut off, not wrapped into a different command
+    if (serialPointer < static_cast<int>(sizeof(serialBuffer)) - 1) {
+      serialBuffer[serialPointer] = c;
+      serialPointer++;
+    }
   }
 }
 
@@ -27,6 +29,13 @@ void serialTerm(const String &input) {
   const int space0 = input.indexOf(' ');
 
   if (space0 <= 0) {
+    return;
+  }
+
+  // The console is for the factory (calibration, test). Once somebody owns the
+  // device it only logs; a factory reset opens it again.
+  if (auth.paired()) {
+    Serial.println(F("console locked: device is paired"));
     return;
   }
 
@@ -48,6 +57,12 @@ void serialTerm(const String &input) {
 
     const double slope = (y2 - y1) / (x2 - x1);
     const double offset = y2 - slope * x2;
+
+    if (!inRange(slope, 0.5, 2) || !inRange(offset, -0.5, 0.5)) {
+      Serial.println(F("ADCCAL: implausible, ignored"));
+      return;
+    }
+
     config.adccal = AdcCal(slope, offset);
     save();
   } else if (cmd.equals("FLAG")) {

@@ -1,253 +1,343 @@
-// STC-Auth v1 — request authentication and secret-field encryption for the
-// local API. Pure logic, no Arduino dependency; glue is in auth.ino, tests in
-// tools/test_auth.cpp, protocol reference in docs/PROTOCOL.md and
-// tools/stc_client.py.
+// STC2 — pairing and the encrypted, mutually authenticated local API. Pure logic,
+// no Arduino dependency: glue in auth.ino, tests in tools/test_auth.cpp, protocol
+// reference in docs/PROTOCOL.md, reference client in tools/stc_client.py.
 //
-//   pairing key K (32 random bytes, issued once while the pairing window is open)
-//   kmac = HMAC(K, "stc-mac-v1")     kenc = HMAC(K, "stc-enc-v1")
+//   pairing (only while the button-opened window is open)
+//     K = HKDF(X25519(eph_dev, eph_app), info = "stc2-pair" || pub_app || pub_dev)
 //
-//   GET /auth/nonce  ->  n=<32 hex>              one-time, 15 s, 4 outstanding
-//   Authorization: STC n=<nonce>,m=<64 hex>
-//   m = HMAC(kmac, n "\n" METHOD "\n" URI "\n" BODY)
-//
-//   Secret form fields are sent as hex(ct), ct = 64 bytes = [len][data][0 pad]
-//   XOR keystream(kenc, n, field name); covered by m (encrypt-then-MAC).
+//   every call: GET /auth/nonce -> n; the client adds its own random c
+//     Authorization: STC2 k=<slot>,n=<32 hex>,c=<32 hex>
+//     request  body = hex(AEAD(key_req, aad = "POST <path>", form))
+//     response body = <status> ":" hex(AEAD(key_res, aad = "<status>", text))
+//     key_req, key_res = HKDF(K, salt = n || c, info = "stc2-req" / "stc2-res")
 
 #ifndef STC_AUTH_H
 #define STC_AUTH_H
+
+#include <stdio.h>
 
 #include "stc_crypto.h"
 
 namespace stc {
 
 constexpr size_t KEY_LEN = 32;
-constexpr size_t NONCE_BYTES = 16;
-constexpr size_t NONCE_HEX = 2 * NONCE_BYTES;
-constexpr size_t MAC_HEX = 2 * SHA256_LEN;
-constexpr size_t SECRET_FIELD_LEN = 64; // bytes of ciphertext
-constexpr size_t SECRET_MAX = SECRET_FIELD_LEN - 1;
-constexpr uint32_t NONCE_TTL_MS = 15 * 1000;
-constexpr size_t NONCE_SLOTS = 4;
+constexpr size_t NONCE_LEN = 16;
+constexpr size_t NONCE_HEX = 2 * NONCE_LEN;
+constexpr size_t PAIR_SLOTS = 4;
+
+constexpr uint32_t TICK_MS = 100;
+constexpr uint32_t NONCE_TTL_TICKS = 100;         // 10 s
+constexpr size_t REPLAY_SLOTS = 32;               // accepted calls per TTL
+constexpr size_t PEER_SLOTS = 6;                  // client addresses tracked for rate limiting
 constexpr uint32_t LOCK_AFTER_FAILURES = 5;
-constexpr uint32_t LOCK_BASE_MS = 30 * 1000;
-constexpr uint32_t LOCK_MAX_MS = 15 * 60 * 1000;
+constexpr uint32_t LOCK_BASE_TICKS = 300;         // 30 s, doubling
+constexpr uint32_t LOCK_MAX_TICKS = 9000;         // 15 min
+constexpr uint32_t FORGET_TICKS = 36000;          // failures older than an hour do not count
 
 typedef void (*RandomFn)(uint8_t *out, size_t n);
 
-enum class AuthResult : uint8_t { OK, UNPAIRED, LOCKED, BAD_HEADER, BAD_NONCE, BAD_MAC };
+enum class AuthResult : uint8_t { OK, UNPAIRED, LOCKED, BAD_HEADER, BAD_NONCE, EXPIRED, BUSY, BAD_TAG };
 
-// signed difference, correct across the 49-day millis() wrap
-inline int32_t since(const uint32_t now, const uint32_t then) { return static_cast<int32_t>(now - then); }
+inline void putBE32(uint8_t *p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v >> 24);
+  p[1] = static_cast<uint8_t>(v >> 16);
+  p[2] = static_cast<uint8_t>(v >> 8);
+  p[3] = static_cast<uint8_t>(v);
+}
 
+inline uint32_t getBE32(const uint8_t *p) {
+  return static_cast<uint32_t>(p[0]) << 24 | static_cast<uint32_t>(p[1]) << 16 | static_cast<uint32_t>(p[2]) << 8 | p[3];
+}
+
+// Device side of the key agreement. `priv` is a fresh random scalar and is erased.
+inline bool agree(uint8_t priv[X25519_LEN], const uint8_t appPub[X25519_LEN], uint8_t devPub[X25519_LEN], uint8_t key[KEY_LEN], uint8_t confirm[SHA256_LEN]) {
+  uint8_t shared[X25519_LEN];
+  x25519Public(priv, devPub);
+  const bool ok = x25519(priv, appPub, shared);
+  wipe(priv, X25519_LEN);
+
+  if (ok) {
+    uint8_t info[9 + 2 * X25519_LEN];
+    memcpy(info, "stc2-pair", 9);
+    memcpy(info + 9, appPub, X25519_LEN);
+    memcpy(info + 9 + X25519_LEN, devPub, X25519_LEN);
+    hkdfSha256(nullptr, 0, shared, sizeof(shared), info, sizeof(info), key, KEY_LEN);
+    hmacSha256(key, KEY_LEN, "stc2-confirm", 12, confirm);
+  }
+
+  wipe(shared, sizeof(shared));
+  return ok;
+}
+
+// `now` is a 100 ms tick counter since boot that does not wrap in practice (13 years).
 struct AuthCore {
-  bool paired = false;
-  uint8_t kmac[32];
-  uint8_t kenc[32];
-  RandomFn random = nullptr;
+  uint8_t keys[PAIR_SLOTS][KEY_LEN];
+  uint8_t used = 0; // bit per slot
 
-  struct Slot {
-    char hex[NONCE_HEX + 1];
-    uint32_t issued;
-    bool live;
-  } slots[NONCE_SLOTS];
+  void begin(const RandomFn random) {
+    random(bootKey, sizeof(bootKey));
+    counter = 0;
 
-  uint32_t failures = 0;
-  uint32_t lockedUntil = 0;
-  bool locked = false;
+    for (auto &r : replay) {
+      r.live = false;
+    }
 
-  AuthCore() {
-    for (auto &s : slots) {
-      s.live = false;
-      s.hex[0] = '\0';
+    for (auto &p : peers) {
+      p = Peer();
     }
   }
 
-  void setKey(const uint8_t key[KEY_LEN]) {
-    deriveKeys(key, kmac, kenc);
-    paired = true;
-    failures = 0;
-    locked = false;
+  bool paired() const { return used != 0; }
 
-    for (auto &s : slots) {
-      s.live = false;
-    }
-  }
-
-  void clear() {
-    wipe(kmac, sizeof(kmac));
-    wipe(kenc, sizeof(kenc));
-    paired = false;
-  }
-
-  bool isLocked(const uint32_t now) {
-    if (locked && since(now, lockedUntil) >= 0) {
-      locked = false;
-    }
-
-    return locked;
-  }
-
-  // Issues a nonce into the oldest slot (overwriting an unused one is fine:
-  // it only costs a legitimate client one retry).
+  // Nonces are not stored when issued: they carry their issue time and a tag, so
+  // asking for many of them cannot push out somebody else's.
   void issueNonce(const uint32_t now, char out[NONCE_HEX + 1]) {
-    size_t pick = 0;
-    bool found = false;
-
-    for (size_t i = 0; i < NONCE_SLOTS; i++) {
-      if (!slots[i].live) {
-        pick = i;
-        found = true;
-        break;
-      }
-    }
-
-    if (!found) {
-      for (size_t i = 1; i < NONCE_SLOTS; i++) {
-        if (since(slots[i].issued, slots[pick].issued) < 0) {
-          pick = i;
-        }
-      }
-    }
-
-    uint8_t raw[NONCE_BYTES];
-    random(raw, sizeof(raw));
-    toHex(raw, sizeof(raw), slots[pick].hex);
-    slots[pick].issued = now;
-    slots[pick].live = true;
-    memcpy(out, slots[pick].hex, NONCE_HEX + 1);
+    uint8_t raw[NONCE_LEN];
+    putBE32(raw, ++counter);
+    putBE32(raw + 4, now);
+    nonceTag(raw, raw + 8);
+    toHex(raw, sizeof(raw), out);
   }
 
-  // header: "STC n=<32 hex>,m=<64 hex>"; body need not be NUL-terminated.
-  AuthResult verify(const char *header, const char *method, const char *uri, const char *body, size_t bodyLen, const uint32_t now, char nonceOut[NONCE_HEX + 1]) {
-    if (!paired) {
+  // Checks and decrypts a request. `body` holds hex digits; on OK it is replaced
+  // by the NUL-terminated plaintext and seal() may be called once for the reply.
+  AuthResult open(const char *header, const char *path, char *body, const size_t bodyLen, const uint32_t now, const uint32_t peerAddress, size_t &plainLen) {
+    session.live = false;
+
+    if (!paired()) {
       return AuthResult::UNPAIRED;
     }
 
-    if (isLocked(now)) {
+    if (isLocked(now, peerAddress)) {
       return AuthResult::LOCKED;
     }
 
-    char nonce[NONCE_HEX + 1];
-    uint8_t mac[SHA256_LEN];
+    uint8_t salt[2 * NONCE_LEN]; // n || c
+    size_t slot;
 
-    if (!parseHeader(header, nonce, mac)) {
-      return fail(now, AuthResult::BAD_HEADER);
+    if (!parseHeader(header, slot, salt) || !(used & (1 << slot)) || bodyLen % 2 || bodyLen / 2 < AEAD_TAG_LEN) {
+      return fail(now, peerAddress, AuthResult::BAD_HEADER);
     }
 
-    Slot *slot = nullptr;
+    uint8_t tag[8];
+    nonceTag(salt, tag);
 
-    for (auto &s : slots) {
-      if (s.live && memcmp(s.hex, nonce, NONCE_HEX) == 0) {
-        slot = &s;
+    if (!ctEqual(tag, salt + 8, sizeof(tag))) {
+      return fail(now, peerAddress, AuthResult::BAD_NONCE); // not ours, or from before a restart
+    }
+
+    const uint32_t id = getBE32(salt);
+
+    if (now - getBE32(salt + 4) > NONCE_TTL_TICKS) {
+      return AuthResult::EXPIRED; // slow client, not an attack
+    }
+
+    Replay *free = nullptr;
+
+    for (auto &r : replay) {
+      if (r.live && now - r.at > NONCE_TTL_TICKS + 1) {
+        r.live = false;
+      }
+
+      if (r.live && r.id == id) {
+        return fail(now, peerAddress, AuthResult::BAD_NONCE);
+      }
+
+      if (!r.live) {
+        free = &r;
+      }
+    }
+
+    if (!free) {
+      return AuthResult::BUSY;
+    }
+
+    uint8_t *data = reinterpret_cast<uint8_t *>(body);
+    const size_t n = bodyLen / 2;
+    uint8_t key[AEAD_KEY_LEN], iv[AEAD_IV_LEN];
+    char aad[64];
+    const int aadLen = snprintf(aad, sizeof(aad), "POST %s", path);
+    messageKey(slot, salt, "stc2-req", key, iv);
+
+    const bool ok = aadLen > 0 && static_cast<size_t>(aadLen) < sizeof(aad) && fromHexN(body, data, n) &&
+                    aeadOpen(key, iv, aad, aadLen, data, n - AEAD_TAG_LEN, data + n - AEAD_TAG_LEN);
+    wipe(key, sizeof(key));
+
+    if (!ok) {
+      return fail(now, peerAddress, AuthResult::BAD_TAG);
+    }
+
+    // one-time from here on; only an authenticated call can fill the table
+    free->live = true;
+    free->id = id;
+    free->at = now;
+    forgive(peerAddress);
+
+    plainLen = n - AEAD_TAG_LEN;
+    body[plainLen] = '\0';
+    messageKey(slot, salt, "stc2-res", session.key, session.iv);
+    session.slot = slot;
+    session.live = true;
+    return AuthResult::OK;
+  }
+
+  static constexpr size_t sealedSize(const size_t n) { return 4 + 2 * (n + AEAD_TAG_LEN) + 1; }
+
+  // Encrypts the reply to the request opened last: "<status>:<hex>". Works once per
+  // request, because a second message under the same key would break the cipher.
+  bool seal(const int status, const char *text, const size_t n, char *out) {
+    if (!session.live || status < 100 || status > 999) {
+      return false;
+    }
+
+    session.live = false;
+    snprintf(out, 5, "%03d:", status);
+
+    // encrypt in the upper half of the buffer, then expand to hex front to back
+    uint8_t *data = reinterpret_cast<uint8_t *>(out) + 4 + n + AEAD_TAG_LEN + 1;
+    memcpy(data, text, n);
+    aeadSeal(session.key, session.iv, out, 3, data, n, data + n);
+    wipe(session.key, sizeof(session.key));
+    toHex(data, n + AEAD_TAG_LEN, out + 4);
+    return true;
+  }
+
+  size_t sessionSlot() const { return session.slot; }
+
+  bool isLocked(const uint32_t now, const uint32_t address) {
+    for (auto &p : peers) {
+      if (p.address == address && p.failures >= LOCK_AFTER_FAILURES && static_cast<int32_t>(p.until - now) > 0) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  uint32_t lockedTicks(const uint32_t now, const uint32_t address) {
+    for (auto &p : peers) {
+      if (p.address == address && isLocked(now, address)) {
+        return p.until - now;
+      }
+    }
+
+    return 0;
+  }
+
+private:
+  struct Replay {
+    uint32_t id;
+    uint32_t at;
+    bool live;
+  } replay[REPLAY_SLOTS];
+
+  struct Peer {
+    uint32_t address = 0;
+    uint32_t failures = 0;
+    uint32_t until = 0; // locked until; otherwise time of the last failure
+  } peers[PEER_SLOTS];
+
+  struct {
+    uint8_t key[AEAD_KEY_LEN];
+    uint8_t iv[AEAD_IV_LEN];
+    size_t slot = 0;
+    bool live = false;
+  } session;
+
+  uint8_t bootKey[32];
+  uint32_t counter = 0;
+
+  void nonceTag(const uint8_t head[8], uint8_t tag[8]) const {
+    uint8_t mac[SHA256_LEN];
+    hmacSha256(bootKey, sizeof(bootKey), head, 8, mac);
+    memcpy(tag, mac, 8);
+  }
+
+  void messageKey(const size_t slot, const uint8_t salt[2 * NONCE_LEN], const char *info, uint8_t key[AEAD_KEY_LEN], uint8_t iv[AEAD_IV_LEN]) const {
+    uint8_t okm[AEAD_KEY_LEN + AEAD_IV_LEN];
+    hkdfSha256(salt, 2 * NONCE_LEN, keys[slot], KEY_LEN, info, strlen(info), okm, sizeof(okm));
+    memcpy(key, okm, AEAD_KEY_LEN);
+    memcpy(iv, okm + AEAD_KEY_LEN, AEAD_IV_LEN);
+    wipe(okm, sizeof(okm));
+  }
+
+  // Failures are counted per client address, so one misbehaving host on the
+  // network cannot lock out the owner's phone.
+  AuthResult fail(const uint32_t now, const uint32_t address, const AuthResult why) {
+    Peer *pick = nullptr;
+
+    for (auto &p : peers) {
+      if (p.failures && p.address == address) {
+        pick = &p;
         break;
       }
     }
 
-    if (!slot) {
-      return fail(now, AuthResult::BAD_NONCE);
-    }
+    if (!pick) {
+      pick = &peers[0];
 
-    // one-time: consumed whether or not the MAC turns out to be right
-    slot->live = false;
+      for (auto &p : peers) {
+        if (!p.failures) {
+          pick = &p;
+          break;
+        }
 
-    if (since(now, slot->issued) > static_cast<int32_t>(NONCE_TTL_MS)) {
-      return fail(now, AuthResult::BAD_NONCE);
-    }
-
-    uint8_t expected[SHA256_LEN];
-    Hmac h;
-    h.init(kmac, sizeof(kmac));
-    h.update(nonce);
-    h.update("\n");
-    h.update(method);
-    h.update("\n");
-    h.update(uri);
-    h.update("\n");
-    h.update(reinterpret_cast<const uint8_t *>(body), bodyLen);
-    h.final(expected);
-
-    if (!ctEqual(expected, mac, SHA256_LEN)) {
-      return fail(now, AuthResult::BAD_MAC);
-    }
-
-    failures = 0;
-    memcpy(nonceOut, nonce, NONCE_HEX + 1);
-    return AuthResult::OK;
-  }
-
-  // Decrypts one secret field into `out` (NUL-terminated). `hexCt` is the raw
-  // 128-digit hex value from the form.
-  bool decryptField(const char *nonce, const char *label, const char *hexCt, char *out, size_t outSize) {
-    uint8_t ct[SECRET_FIELD_LEN];
-    uint8_t pt[SECRET_FIELD_LEN];
-
-    if (!fromHex(hexCt, ct, sizeof(ct))) {
-      return false;
-    }
-
-    ctrCrypt(kenc, nonce, label, ct, pt, sizeof(pt));
-
-    const size_t len = pt[0];
-    const bool ok = len <= SECRET_MAX && len < outSize;
-
-    if (ok) {
-      memcpy(out, pt + 1, len);
-      out[len] = '\0';
-    }
-
-    wipe(pt, sizeof(pt));
-    return ok;
-  }
-
-private:
-  AuthResult fail(const uint32_t now, const AuthResult why) {
-    failures++;
-
-    if (failures >= LOCK_AFTER_FAILURES) {
-      const uint32_t shift = failures - LOCK_AFTER_FAILURES;
-      uint32_t wait = shift >= 5 ? LOCK_MAX_MS : LOCK_BASE_MS << shift;
-
-      if (wait > LOCK_MAX_MS) {
-        wait = LOCK_MAX_MS;
+        if (static_cast<int32_t>(p.until - pick->until) < 0) {
+          pick = &p;
+        }
       }
 
-      locked = true;
-      lockedUntil = now + wait;
+      *pick = Peer();
+      pick->address = address;
+    }
+
+    if (static_cast<int32_t>(now - pick->until) > static_cast<int32_t>(FORGET_TICKS)) {
+      pick->failures = 0;
+    }
+
+    pick->failures++;
+    pick->until = now;
+
+    if (pick->failures >= LOCK_AFTER_FAILURES) {
+      const uint32_t shift = pick->failures - LOCK_AFTER_FAILURES;
+      const uint32_t wait = shift >= 5 ? LOCK_MAX_TICKS : LOCK_BASE_TICKS << shift;
+      pick->until = now + (wait < LOCK_MAX_TICKS ? wait : LOCK_MAX_TICKS);
+      lockouts += pick->failures == LOCK_AFTER_FAILURES;
     }
 
     return why;
   }
 
-  static bool parseHeader(const char *header, char nonce[NONCE_HEX + 1], uint8_t mac[SHA256_LEN]) {
-    if (!header || strncmp(header, "STC n=", 6) != 0) {
-      return false;
+  void forgive(const uint32_t address) {
+    for (auto &p : peers) {
+      if (p.address == address) {
+        p = Peer();
+      }
     }
-
-    const char *n = header + 6;
-
-    if (strlen(n) != NONCE_HEX + 3 + MAC_HEX || n[NONCE_HEX] != ',' || n[NONCE_HEX + 1] != 'm' || n[NONCE_HEX + 2] != '=') {
-      return false;
-    }
-
-    uint8_t raw[NONCE_BYTES];
-    char tmp[NONCE_HEX + 1];
-    memcpy(tmp, n, NONCE_HEX);
-    tmp[NONCE_HEX] = '\0';
-
-    if (!fromHex(tmp, raw, sizeof(raw))) {
-      return false;
-    }
-
-    // normalise to lower case so it compares against what we issued
-    toHex(raw, sizeof(raw), nonce);
-    return fromHex(n + NONCE_HEX + 3, mac, SHA256_LEN);
   }
+
+  static bool parseHeader(const char *h, size_t &slot, uint8_t salt[2 * NONCE_LEN]) {
+    // "STC2 k=0,n=<32>,c=<32>"
+    if (!h || strlen(h) != 8 + 3 + NONCE_HEX + 3 + NONCE_HEX || strncmp(h, "STC2 k=", 7) != 0) {
+      return false;
+    }
+
+    slot = static_cast<size_t>(h[7] - '0');
+    const char *n = h + 8;
+    const char *c = n + 3 + NONCE_HEX;
+
+    return slot < PAIR_SLOTS && strncmp(n, ",n=", 3) == 0 && strncmp(c, ",c=", 3) == 0 &&
+           fromHexN(n + 3, salt, NONCE_LEN) && fromHexN(c + 3, salt + NONCE_LEN, NONCE_LEN);
+  }
+
+public:
+  uint32_t lockouts = 0; // total, for the event log
 };
 
 // ---- application/x-www-form-urlencoded --------------------------------------
 
 // Looks `name` up in "a=1&b=2" and writes the percent-decoded value.
-// Returns false if absent or if the value does not fit.
+// Returns false if absent, malformed, containing NUL, or too long for `out`.
 inline bool formGet(const char *body, const char *name, char *out, size_t outSize) {
   const size_t nameLen = strlen(name);
   const char *p = body;
@@ -276,7 +366,7 @@ inline bool formGet(const char *body, const char *name, char *out, size_t outSiz
           const int hi = hexValue(v[1]);
           const int lo = hexValue(v[2]);
 
-          if (hi < 0 || lo < 0) {
+          if (hi < 0 || lo < 0 || (hi | lo) == 0) {
             return false;
           }
 

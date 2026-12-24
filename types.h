@@ -100,9 +100,37 @@ struct MQTTConfig {
   }
 };
 
+// Everything from here on was appended to the layout of the 2019 firmware. Fields
+// may only be added at the end of Config, or stored settings shift.
+
 struct AuthConfig {
-  uint8_t magic; // 0xA5 = paired; erased flash (0xFF) = not paired
-  uint8_t key[32]; // pairing key; flash is not encrypted on the ESP8266, see docs/SECURITY.md
+  uint8_t magic; // AUTH_MAGIC if valid; erased flash reads 0xFF
+  uint8_t used;  // bit per slot
+  uint8_t next;  // slot the next pairing takes when all are used
+  uint8_t reserved;
+  uint8_t key[4][32]; // plain in flash, the ESP8266 cannot encrypt it: docs/SECURITY.md
+  uint32_t check;     // CRC-32 of the fields above; a mismatch means "not paired"
+};
+
+// Security-relevant events, readable in the app (EN 18031-2 LGM).
+enum class EVENT : uint8_t {
+  FACTORY_RESET = 1, SETUP_OPENED, PAIRED, UNPAIRED, LOCKOUT,
+  WIFI_CHANGED, MQTT_CHANGED, SENSOR_CHANGED,
+  UPDATE_INSTALLED, UPDATE_REJECTED,
+};
+
+struct LogEntry {
+  uint32_t time; // seconds since 1970, 0 if the clock was not set
+  uint16_t number;
+  EVENT event;
+  uint8_t detail;
+};
+
+struct EventLog {
+  uint8_t magic;
+  uint8_t reserved;
+  uint16_t total; // number of the latest entry
+  LogEntry entries[32];
 };
 
 struct Config {
@@ -118,10 +146,18 @@ struct Config {
   double nightValue;
   double slope;
 
-  unsigned char weekly[168]; // boolean
+  unsigned char weekly[168]; // boolean, starting Monday 00:00 local time
   unsigned char nightly[168]; // boolean
 
   MQTTConfig mqtt;
 
-  AuthConfig auth; // keep last: appending preserves the stored layout of older firmware
+  AuthConfig auth;
+  char tz[48]; // POSIX time zone of the schedule
+  EventLog log;
 };
+
+#ifdef __XTENSA__
+static_assert(offsetof(Config, sensor) == 112 && offsetof(Config, weekly) == 184 && offsetof(Config, mqtt) == 520 && offsetof(Config, auth) >= 874,
+              "stored settings of devices in the field would shift");
+#endif
+static_assert(sizeof(Config) <= 4096, "one flash sector");

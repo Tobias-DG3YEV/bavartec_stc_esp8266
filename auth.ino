@@ -1,233 +1,314 @@
-// Authentication glue for the local HTTP API. Logic lives in stc_auth.h
-// (host-tested); protocol description in docs/PROTOCOL.md.
+// Glue between the web server and stc_auth.h (protocol: docs/PROTOCOL.md).
 //
-// Unauthenticated endpoints, by design the only ones:
-//   GET  /pair/status   paired?, window open?
-//   POST /pair/begin    only while the pairing window is open (button long-press)
-//   GET  /auth/nonce    one-time nonce for the next signed request
-//   GET  /generate_204  captive-portal probe
-// Everything else goes through authorize().
+// Plain endpoints, by design the only ones:
+//   GET  /pair/status   is a pairing window open?
+//   POST /pair/begin    key agreement, only while the window is open
+//   GET  /auth/nonce    one-time challenge for the next call
+// Everything else is registered with onSecure() (web.ino).
 
 #include <ESP8266WebServer.h>
 
-#include "stc_auth.h"
+#include "stc_stack.h"
 
-// .ino files are concatenated alphabetically; these are defined further down
-// (web.ino, gpio.ino) and unlike functions get no automatic prototype.
+// .ino files are concatenated alphabetically; unlike functions, variables that
+// are defined further down get no automatic prototype.
 extern ESP8266WebServer server;
-extern unsigned long statusLED;
+extern boolean pairingOpen;
 
-constexpr unsigned long PAIRING_WINDOW_MS = 120UL * 1000;
-constexpr uint8_t AUTH_MAGIC = 0xA5;
+static_assert(stc::PAIR_SLOTS == sizeof(AuthConfig::key) / stc::KEY_LEN, "slot count");
+
+constexpr uint8_t AUTH_MAGIC = 0xA6;
 
 stc::AuthCore auth;
-boolean pairingOpen = false;
-unsigned long pairingUntil = 0;
 
-// Parsed body of the request being served (only valid inside an authorized handler).
-String authBody;
-char authNonce[stc::NONCE_HEX + 1];
+String authBody; // decrypted form of the call being served
+int authSlot = -1;
 
-// Hardware RNG register, mixed with timing jitter and whitened through SHA-256.
-// The ESP8266 RNG is only a true RNG while the radio is on, which it always is
-// when this runs (the API is only reachable over Wi-Fi).
+uint32_t ticks() {
+  return static_cast<uint32_t>(micros64() / (stc::TICK_MS * 1000));
+}
+
+// The hardware RNG, conditioned with SHA-256. Espressif documents the register as
+// a true RNG while the radio is on; the radio is on whenever keys are made. Every
+// 32 output bytes take 128 bytes of RNG output spread over some 100 us.
 void authRandom(uint8_t* out, size_t n) {
   static uint32_t counter = 0;
 
   for (size_t off = 0; off < n; off += stc::SHA256_LEN) {
-    stc::Sha256 sha;
-    sha.init();
+    br_sha256_context sha;
+    br_sha256_init(&sha);
 
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 32; i++) {
       const uint32_t r = RANDOM_REG32;
-      sha.update(reinterpret_cast<const uint8_t*>(&r), sizeof(r));
+      br_sha256_update(&sha, &r, sizeof(r));
       delayMicroseconds(1 + (r & 3));
     }
 
-    const uint32_t mix[3] = {micros(), ESP.getCycleCount(), counter++};
-    sha.update(reinterpret_cast<const uint8_t*>(mix), sizeof(mix));
+    const uint32_t mix[3] = {static_cast<uint32_t>(micros()), ESP.getCycleCount(), counter++};
+    br_sha256_update(&sha, mix, sizeof(mix));
 
     uint8_t block[stc::SHA256_LEN];
-    sha.final(block);
+    br_sha256_out(&sha, block);
 
-    const size_t take = n - off < stc::SHA256_LEN ? n - off : stc::SHA256_LEN;
-    memcpy(out + off, block, take);
+    memcpy(out + off, block, min(n - off, sizeof(block)));
     stc::wipe(block, sizeof(block));
   }
 }
 
+uint32_t authCheck() {
+  return stc::crc32(&config.auth, offsetof(AuthConfig, check));
+}
+
+void applyAuth() {
+  auth.used = config.auth.used;
+  memcpy(auth.keys, config.auth.key, sizeof(auth.keys));
+}
+
+// Caller must save().
+void storeAuth() {
+  config.auth.magic = AUTH_MAGIC;
+  config.auth.reserved = 0;
+  config.auth.check = authCheck();
+  applyAuth();
+}
+
 void setupAuth() {
-  auth.random = authRandom;
+  auth.begin(authRandom);
+  applyAuth();
+  Serial.println(auth.paired() ? F("auth: paired") : F("auth: not paired; hold the button for 3 s"));
 
-  if (config.auth.magic == AUTH_MAGIC) {
-    auth.setKey(config.auth.key);
-    Serial.println(F("auth: paired"));
-  } else {
-    Serial.println(F("auth: not paired; long-press the button to pair"));
-  }
-
-  server.on("/pair/status", handlePairStatus);
-  server.on("/pair/begin", handlePairBegin);
-  server.on("/auth/nonce", handleAuthNonce);
-
-  const char* headers[] = {"Authorization"};
-  server.collectHeaders(headers, 1);
-}
-
-void openPairing() {
-  pairingOpen = true;
-  pairingUntil = millis() + PAIRING_WINDOW_MS;
-  Serial.println(F("auth: pairing window open"));
-}
-
-void closePairing() {
-  pairingOpen = false;
-  Serial.println(F("auth: pairing window closed"));
+  server.on("/pair/status", HTTP_GET, handlePairStatus);
+  server.on("/pair/begin", HTTP_POST, handlePairBegin);
+  server.on("/auth/nonce", HTTP_GET, handleAuthNonce);
+  server.collectHeaders("Authorization");
 }
 
 void loopAuth() {
-  if (pairingOpen && stc::since(millis(), pairingUntil) >= 0) {
-    closePairing();
-  }
+  static uint32_t logged = 0;
+  static unsigned long lastLogged = 0;
 
-  if (pairingOpen) {
-    // fast blink; overrides what loopWiFi/loopSmartConfig set this iteration
-    statusLED = 0x80;
+  // one flash write per hour at most, however hard somebody tries
+  if (auth.lockouts != logged && (logged == 0 || millis() - lastLogged >= 3600UL * 1000)) {
+    logged = auth.lockouts;
+    lastLogged = millis();
+    logEvent(EVENT::LOCKOUT, 0);
+    save();
   }
 }
 
 void handlePairStatus() {
-  String text = "paired=";
-  text += auth.paired ? "1" : "0";
-  text += "&open=";
+  String text = F("v=2&open=");
   text += pairingOpen ? "1" : "0";
-  server.send(200, "text/plain", text.c_str());
+  text += F("&paired=");
+  text += auth.paired() ? "1" : "0";
+  server.send(200, "text/plain", text);
 }
 
+// The button press is the proof of presence. X25519 keeps the key secret from
+// anybody who records the exchange; an active man in the middle during the window
+// is a documented residual risk (docs/SECURITY.md).
 void handlePairBegin() {
   if (!pairingOpen) {
-    server.send(403, "text/plain", "pairing window closed");
+    server.send(403, "text/plain", "closed");
     return;
   }
 
-  uint8_t key[stc::KEY_LEN];
-  authRandom(key, sizeof(key));
+  char hex[2 * stc::X25519_LEN + 1];
+  uint8_t appPub[stc::X25519_LEN];
 
-  config.auth.magic = AUTH_MAGIC;
-  memcpy(config.auth.key, key, sizeof(key));
+  if (!stc::formGet(server.arg("plain").c_str(), "pub", hex, sizeof(hex)) || !stc::fromHex(hex, appPub, sizeof(appPub))) {
+    server.send(400, "text/plain", "invalid");
+    return;
+  }
+
+  uint8_t priv[stc::X25519_LEN], devPub[stc::X25519_LEN], key[stc::KEY_LEN], confirm[stc::SHA256_LEN];
+  authRandom(priv, sizeof(priv));
+
+  AgreeJob job = {priv, appPub, devPub, key, confirm, false};
+  thunk_stc_agree(&job);
+
+  if (!job.ok) {
+    server.send(400, "text/plain", "invalid");
+    return;
+  }
+
+  // first free slot, otherwise replace the pairing that is longest ago
+  size_t slot = config.auth.next % stc::PAIR_SLOTS;
+
+  for (size_t i = 0; i < stc::PAIR_SLOTS; i++) {
+    if (!(config.auth.used & (1 << i))) {
+      slot = i;
+      break;
+    }
+  }
+
+  memcpy(config.auth.key[slot], key, sizeof(key));
+  stc::wipe(key, sizeof(key));
+  config.auth.used |= 1 << slot;
+  config.auth.next = (slot + 1) % stc::PAIR_SLOTS;
+  storeAuth();
+  logEvent(EVENT::PAIRED, slot);
   save();
-
-  auth.setKey(key);
   closePairing();
 
-  char hex[2 * stc::KEY_LEN + 1];
-  stc::toHex(key, sizeof(key), hex);
-  stc::wipe(key, sizeof(key));
-
-  String text = "key=";
+  String text = F("k=");
+  text += static_cast<int>(slot);
+  text += F("&pub=");
+  stc::toHex(devPub, sizeof(devPub), hex);
   text += hex;
-  server.send(200, "text/plain", text.c_str());
-  stc::wipe(hex, sizeof(hex));
+  text += F("&confirm=");
+  stc::toHex(confirm, sizeof(confirm), hex);
+  text += hex;
+  server.send(200, "text/plain", text);
 }
 
 void handleAuthNonce() {
-  if (!auth.paired || auth.isLocked(millis())) {
-    server.send(403, "text/plain", "");
+  if (!auth.paired()) {
+    server.send(403, "text/plain", "unpaired");
     return;
   }
 
   char nonce[stc::NONCE_HEX + 1];
-  auth.issueNonce(millis(), nonce);
+  auth.issueNonce(ticks(), nonce);
 
-  String text = "n=";
+  String text = F("n=");
   text += nonce;
-  server.send(200, "text/plain", text.c_str());
+  server.send(200, "text/plain", text);
 }
 
-// Returns true if the request carries a valid signature. Otherwise the error
-// response has been sent already. On success authBody/authNonce are set.
+// Decrypts the call into authBody. Otherwise the error has been sent already.
 boolean authorize() {
   const String header = server.header("Authorization");
-  authBody = server.arg("plain");
-
-  const char* method = "OTHER";
-
-  switch (server.method()) {
-    case HTTP_GET: method = "GET"; break;
-    case HTTP_POST: method = "POST"; break;
-    default: break;
-  }
-
   const String uri = server.uri();
+  const uint32_t peer = server.client().remoteIP().v4();
 
-  const stc::AuthResult result = auth.verify(header.c_str(), method, uri.c_str(), authBody.c_str(), authBody.length(), millis(), authNonce);
+  authBody = server.arg("plain");
+  size_t length = 0;
+  const stc::AuthResult result = auth.open(header.c_str(), uri.c_str(), authBody.begin(), authBody.length(), ticks(), peer, length);
 
   switch (result) {
     case stc::AuthResult::OK:
+      authBody.remove(length); // drops the rest of the hex digits
+      authSlot = auth.sessionSlot();
       return true;
 
     case stc::AuthResult::UNPAIRED:
       server.send(403, "text/plain", "unpaired");
       break;
 
+    case stc::AuthResult::BUSY:
+      server.sendHeader("Retry-After", "10");
+      server.send(429, "text/plain", "busy");
+      break;
+
     case stc::AuthResult::LOCKED:
-      server.sendHeader("Retry-After", "60");
+      server.sendHeader("Retry-After", String(auth.lockedTicks(ticks(), peer) / 10 + 1));
       server.send(429, "text/plain", "locked");
       break;
 
     default:
-      server.sendHeader("WWW-Authenticate", "STC");
+      server.sendHeader("WWW-Authenticate", "STC2");
       server.send(401, "text/plain", "unauthorized");
       break;
   }
 
-  // reason code only; never the header, nonce or body
-  Serial.print(F("auth: rejected "));
-  Serial.print(uri);
-  Serial.print(F(" ("));
-  Serial.print(static_cast<int>(result));
-  Serial.println(F(")"));
-
+  // reason code only; never the header or the body
+  Serial.printf_P(PSTR("auth: rejected (%d)\n"), static_cast<int>(result));
   authBody = "";
   return false;
 }
 
-// Plain (non-secret) form field of the authorized request.
+// Field of the decrypted form, or "" if absent.
 String authArg(const char* name) {
   char buf[257];
   return stc::formGet(authBody.c_str(), name, buf, sizeof(buf)) ? String(buf) : String();
 }
 
-// Encrypted form field: value is "e" + 128 hex digits (see stc_auth.h).
-boolean authSecret(const char* name, char* out, size_t outSize) {
-  char buf[1 + 2 * stc::SECRET_FIELD_LEN + 1];
+// Encrypted reply. Each call is answered exactly once.
+void reply(const int status, const String &text) {
+  std::unique_ptr<char[]> out(new (std::nothrow) char[stc::AuthCore::sealedSize(text.length())]);
 
-  if (!stc::formGet(authBody.c_str(), name, buf, sizeof(buf)) || buf[0] != 'e') {
-    return false;
+  if (!out || !auth.seal(status, text.c_str(), text.length(), out.get())) {
+    server.send(500, "text/plain", "");
+    return;
   }
 
-  return auth.decryptField(authNonce, name, buf + 1, out, outSize);
+  server.send(200, "text/plain", out.get());
 }
 
-// Calls fn(name, value) for every field of the authorized request body.
+void reply(const int status) {
+  reply(status, String());
+}
+
+// Calls fn(name, value) for every field of the call.
 void forEachAuthArg(void (*fn)(const String& name, const String& value)) {
-  const String body = authBody;
   int index = 0;
 
-  while (index <= static_cast<int>(body.length())) {
-    int end = body.indexOf('&', index);
+  while (index < static_cast<int>(authBody.length())) {
+    int end = authBody.indexOf('&', index);
 
     if (end < 0) {
-      end = body.length();
+      end = authBody.length();
     }
 
-    const int eq = body.indexOf('=', index);
+    const int eq = authBody.indexOf('=', index);
 
     if (eq > index && eq < end) {
-      const String name = body.substring(index, eq);
+      const String name = authBody.substring(index, eq);
       fn(name, authArg(name.c_str()));
     }
 
     index = end + 1;
   }
+}
+
+// ---- event log ---------------------------------------------------------------
+
+// Caller must save(). `detail` is the pairing slot, the sensor number, whether the
+// setup access point was started, or 0.
+void logEvent(const EVENT event, const uint8_t detail) {
+  EventLog &log = config.log;
+  const size_t size = sizeof(log.entries) / sizeof(log.entries[0]);
+
+  if (log.magic != AUTH_MAGIC) {
+    memset(&log, 0, sizeof(log));
+    log.magic = AUTH_MAGIC;
+  }
+
+  LogEntry &entry = log.entries[log.total % size];
+  log.total++;
+  entry.time = clockSet ? static_cast<uint32_t>(time(nullptr)) : 0;
+  entry.number = log.total;
+  entry.event = event;
+  entry.detail = detail;
+}
+
+// "number,time,event,detail;..." latest first
+String logText() {
+  const EventLog &log = config.log;
+  const size_t size = sizeof(log.entries) / sizeof(log.entries[0]);
+  String text;
+
+  if (log.magic != AUTH_MAGIC) {
+    return text;
+  }
+
+  for (size_t i = 0; i < size; i++) {
+    const LogEntry &entry = log.entries[(log.total - 1 - i + size * 4096) % size];
+
+    if (static_cast<uint8_t>(entry.event) == 0) {
+      break;
+    }
+
+    text += entry.number;
+    text += ',';
+    text += entry.time;
+    text += ',';
+    text += static_cast<int>(entry.event);
+    text += ',';
+    text += entry.detail;
+    text += ';';
+  }
+
+  return text;
 }

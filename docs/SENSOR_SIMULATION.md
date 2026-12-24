@@ -57,11 +57,15 @@ range a boiler outdoor sensor sees.
 
 **Summary:** 11 of 15 types cover −30 … +40 °C. The four that do not are
 NTC1K (stops at +25 °C), NTC20K (stops at −19 °C), NI100 (stops at −21 °C) and
-NI1000 (stops at +35 °C). Outside its window the ladder reports
-`IS_LOW`/`IS_HIGH`; `coreGPIO()` then reports "not good", and after 5 s
-`loopGPIO()` releases the relay (`setActive(false)`) and retries hourly. That
-gives the real sensor back to the boiler only if the de-energised relay wires
-it through. Confirm that on the schematic.
+NI1000 (stops at +35 °C).
+
+What happens at the edge: the ladder stays at its last value. The box
+gives up only when both the measured and the shifted temperature lie outside the
+window on the same side, because then it can no longer express the difference
+(`coreGPIO()`). It also gives up when the sensor is missing or implausible. After 5 s
+`loopGPIO()` then releases the relay and tries again every hour. That gives the
+real sensor back to the boiler only if the de-energised relay wires it through.
+Confirm that on the schematic.
 
 Resolution is not the limiting factor: one PWM duty LSB (5000 ticks) is
 ≤ 0.11 K for every type.
