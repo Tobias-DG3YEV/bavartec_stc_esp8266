@@ -23,6 +23,9 @@ extern "C" {
 } // extern "C"
 
 namespace emu {
+// RANDOM_REG32 of the host core is random(), which starts the same way every time
+const bool seeded = (srandom(time(nullptr) ^ (getpid() << 16)), true);
+
 
 int readInt(const char* file, const int fallback) {
   FILE* f = fopen(file, "r");

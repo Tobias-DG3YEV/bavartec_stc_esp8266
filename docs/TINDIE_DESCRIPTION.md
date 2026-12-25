@@ -16,6 +16,7 @@ The firmware is open source and a schematic diagram of the circuit is provided. 
 
 * Firmware, schematic and documentation: https://github.com/Tobias-DG3YEV/bavartec_stc_esp8266
 * Android / iOS app: https://github.com/Tobias-DG3YEV/bavartec_stc_flutter
+* Server for remote control over the Internet, to run your own (Debian): https://github.com/Tobias-DG3YEV/stc-server
 
 #### Supported sensors
 

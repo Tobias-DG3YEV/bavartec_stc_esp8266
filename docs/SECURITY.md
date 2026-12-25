@@ -1,7 +1,7 @@
 # Security and RED assessment of the Smart Thermo Control
 
-Scope: this firmware (ESP8266), the app (`bavartec_stc_flutter`) and the broker
-configuration (`bavartec_vernemq`). State: December 2026.
+Scope: this firmware (ESP8266), the app (`bavartec_stc_flutter`) and the MQTT server for remote
+control (`stc-server`). State: December 2026.
 
 **This is an engineering assessment and not a declaration of conformity.** Whether the
 product may carry the CE mark is decided by the manufacturer (or whoever places it
@@ -62,7 +62,7 @@ decision; this table is a starting point for it.
 | GEC-7 (Part 2) sensors | Measures the outdoor sensor only. No microphone, camera or location. The Wi-Fi scan runs only when the app asks for it | done |
 | CRY cryptography | X25519, HKDF, HMAC and SHA-256, ChaCha20-Poly1305, TLS 1.2, RSA-2048, all from BearSSL | done |
 | LGM (Part 2) event log | The last 32 security events with time, kept over restarts, shown in the app | done |
-| DLM (Part 2) deletion | Factory reset by button (10 s) or app erases everything the user entered. Account data on the server: see section 4 | done / *(open)* |
+| DLM (Part 2) deletion | Factory reset by button (10 s) or app erases everything the user entered. The app deletes the account on the default server, `stc-server remove` one on a server of your own | done |
 | UNM (Part 2) user notification | The app points out new events in the log | done; notices about changed privacy terms are yours |
 
 ## 3. Interfaces (GEC-4)
@@ -81,19 +81,17 @@ decision; this table is a starting point for it.
 
 ## 4. What only you can do
 
-1. **Replace the EC2 key.** `bavartec_vernemq/.ssh/key-ec2-admin.pem` is in the git history of a
-   public repository. Create a new key pair, install it, remove the old public key from
-   `authorized_keys`, delete the pair in AWS, check CloudTrail and `last`. Treat everything on
-   that server as exposed: TLS key, Erlang cookie, user database. Deleting the
-   file from git changes nothing, because copies exist.
-2. **Deploy the broker ACL and test it.** `bavartec_vernemq/mqtt/vmq.acl` restricts every user to
-   `user/<name>/#`. Then run `tests/mqtt/acl_isolation` with two test accounts. Without an ACL a
-   user could read other people's temperatures and switch their heating.
-3. **Update the broker.** VerneMQ 1.9.2 is from 2019; current is 2.2.
+1. **Retire the former server on AWS.** `bavartec_vernemq/.ssh/key-ec2-admin.pem` is in the git
+   history of a public repository. Deleting the file there changes nothing, because copies exist.
+   Delete the instance, its disks and the key pair, and all DNS entries that lead to it. If it is
+   still needed, treat everything on it as exposed: TLS key, Erlang cookie, user database.
+2. **Install `stc-server` on `mqtt.cartain.de`**, the default server of the app, and switch
+   registration on. Until then remote control works only with a server of your own.
+3. **Keep that server up to date** (`unattended-upgrades`), and run `stc-server check` now and then.
 4. **Create the update signing key** and keep it offline (`RELEASE.md`).
 5. **Set up vulnerability handling**: a contact address, someone who can report to the authorities
    within 24 hours (CRA Art. 14), a stated support period.
-6. **Privacy**: privacy notice, a way to delete the account on `api.mqtt.bavartec.de`.
+6. **Privacy**: a privacy notice that covers the accounts and the log of the MQTT server.
 7. **Technical file**: risk assessment, justifications for section 2, manual, test reports for
    Art. 3(1) and 3(2), EU declaration of conformity.
 
@@ -127,7 +125,10 @@ your lab or a lawyer.
 | critical | EC2 private key in a public repository | **open, section 4** |
 | critical | SmartConfig broadcast the Wi-Fi password to everybody in range | fixed, removed |
 | high | Update images were not signed | fixed |
-| high | Broker without visible topic ACL | ACL prepared, **deployment open** |
+| high | Broker without visible topic ACL | fixed, `stc-server` keeps accounts apart |
+| high | The login for the former server went to whoever holds its name | fixed, dropped at the upgrade |
+| medium | A server that hangs up after the login was called again without a pause | fixed |
+| medium | The MQTT client id was the MAC address. Who knew it could push the box off a shared server | fixed, random |
 | high | Schedule ran in UTC with the week starting on Sunday, the app shows Monday and local time | fixed |
 | high | Schedule never ran on devices without MQTT, because the clock was not set | fixed |
 | high | Remote crash by a bad schedule, calibration text or MQTT topic | fixed |
@@ -139,13 +140,13 @@ your lab or a lawyer.
 | medium | MQTT buffer too small for a long user name, retained messages fetched every minute | fixed |
 | medium | A long button press was lost while a server did not answer | fixed |
 | medium | Wi-Fi password in the serial log, in app storage and in `/debug/query` | fixed |
-| low | Erlang cookie `vmq`, cluster port open, `$SYS` readable | configuration prepared, **cookie open** |
+| low | Erlang cookie `vmq`, cluster port open, `$SYS` readable | gone with the former server |
 
 ## 7. How it was checked
 
 `bash tools/run_tests.sh` runs the unmodified sketch as a Linux program and talks to it
-over real sockets with an independent client: 27 scenarios including first setup, upgrade from the
-2019 settings, replay, tampering, lockout, absurd sensor readings, a dead broker and
+over real sockets with an independent client: 29 scenarios including first setup, upgrade from the
+2019 settings, replay, tampering, lockout, absurd sensor readings, dead and rude brokers and
 both ways of factory reset. The primitives are checked against the vectors of RFC 7748,
 5869 and 8439. The firmware compiles with ESP8266 core 3.1.2.
 

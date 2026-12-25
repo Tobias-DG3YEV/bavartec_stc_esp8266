@@ -6,7 +6,7 @@ the independent reference client.
 
 Not covered by an emulator: the radio, flash wear, timing and memory of the chip.
 """
-import concurrent.futures, itertools, os, pathlib, pty, socket, struct, subprocess, sys, tempfile, time, unittest, urllib.parse
+import concurrent.futures, contextlib, itertools, os, pathlib, pty, socket, struct, subprocess, sys, tempfile, threading, time, unittest, urllib.parse
 
 from stc_client import Client, ProtocolError, form, open_response, seal_request
 
@@ -359,6 +359,38 @@ class Calls(DeviceTest):
 
         self.assertEqual(self.c.call("/config/input", {"type": "P7"})[0], 400)
 
+    def test_mqtt_server_that_hangs_up(self):
+        """The box must not call it again and again without a pause."""
+        logins = []
+
+        def serve(server):
+            while True:
+                try:
+                    connection, _ = server.accept()
+                except OSError:
+                    return  # the test is over
+                with connection, contextlib.suppress(OSError):
+                    login = connection.recv(512)
+                    if login:
+                        logins.append(login)
+                        connection.sendall(b"\x20\2\0\0")  # welcome
+                        connection.recv(512)  # the subscription
+                        # a reset, because the host network code does not notice a normal end
+                        connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            threading.Thread(target=serve, args=(server,), daemon=True).start()
+            self.c.call("/config/wifi", {"ssid": "HomeNet", "pass": "secret pass&1=%"})
+            self.c.call("/config/mqtt", {"server": "127.0.0.1", "port": server.getsockname()[1], "user": "me", "pass": "x"})
+            wait(lambda: logins, 60)
+            time.sleep(6)  # 24 s for the box
+
+        self.assertTrue(2 <= len(logins) <= 6, len(logins))
+        # the same id each time, and one that others cannot know
+        ids = {login[14:14 + login[13]] for login in logins}
+        self.assertEqual(len(ids), 1)
+        self.assertRegex(ids.pop().decode(), r"^stc[0-9a-f]{9,16}$")
+
     def test_mqtt_settings(self):
         c = self.c
         ok = {"server": "mqtt.example.org", "port": 8883, "user": "me", "pass": "p&=% ü"}
@@ -454,7 +486,7 @@ class Setup(DeviceTest):
 
 
 class Upgrade(unittest.TestCase):
-    def test_settings_of_the_2019_firmware_survive(self):
+    def upgraded(self, mqtt_server):
         d = Device()
         self.addCleanup(d.close)
         d.stop()
@@ -467,13 +499,21 @@ class Upgrade(unittest.TestCase):
         old[144] = 1
         struct.pack_into("<dddd", old, 152, 293.15, 295.15, 290.15, 1.3)
         old[184:520] = b"\1" * 168 + b"\0" * 168
-        old[520:533] = b"mqtt.invalid\0"
+        old[520:521 + len(mqtt_server)] = mqtt_server + b"\0"
         struct.pack_into("<H", old, 776, 65535)
         old[778:781] = b"me\0"
         old[810:813] = b"pw\0"
         (d.dir / "eeprom").write_bytes(old + b"\xff" * (4096 - 880))
         d.start()
-        c = d.paired()
+        return d.paired()
+
+    def test_login_for_the_first_server_is_dropped(self):
+        # it is switched off, and its name could fall into other hands
+        q = parse(self.upgraded(b"mqtt.bavartec.de").call("/debug/query")[1])
+        self.assertEqual((q["mqtt.server"], q["mqtt.port"], q["mqtt.user"], q["sensor"]), ("mqtt.cartain.de", "8883", "", "NTC10K"))
+
+    def test_settings_of_the_2019_firmware_survive(self):
+        c = self.upgraded(b"mqtt.invalid")
         q = parse(c.call("/debug/query")[1])
         self.assertEqual((q["sensor"], q["enabled"], q["controlValue"], q["slope"], q["adccal.slope"], q["mqtt.port"], q["mqtt.user"], q["tz"]),
                          ("NTC10K", "true", "295.15", "1.30", "1.0100", "8883", "me", "CET-1CEST,M3.5.0,M10.5.0/3"))

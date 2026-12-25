@@ -6,8 +6,8 @@ sensor, shifts the temperature, and presents the matching resistance of the same
 sensor type to the controller. The shift is set remotely over MQTT or locally
 through the app.
 
-Companion repositories: `bavartec_stc_flutter` (Android/iOS app) and
-`bavartec_vernemq` (MQTT broker configuration).
+Companion repositories: `bavartec_stc_flutter` (Android/iOS app) and `stc-server`
+(MQTT server for remote control, for Debian; anyone can run their own).
 
 ## Supported sensors
 

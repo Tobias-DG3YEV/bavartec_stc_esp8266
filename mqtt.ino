@@ -140,6 +140,10 @@ void loopMQTT_STA() {
     lastState = state;
   }
 
+  if (state == MQTT_CONNECTED && millis() - lastConnect > 60 * 1000) {
+    mqttRetryCount = 0;
+  }
+
   if (config.mqtt.user[0] == '\0' || state == MQTT_CONNECTED || (mqttRetryWait && millis() - lastConnect < mqttRetryWait)) {
     return;
   }
@@ -171,17 +175,18 @@ void loopMQTT_STA() {
     }
   }
 
-  if (mqttClient.connect(WiFi.macAddress().c_str(), config.mqtt.user, config.mqtt.pass)) {
+  // Brokers drop an older connection with the same client id, whoever's it is. With a
+  // random one, nobody who knows the MAC address can throw this box out.
+  static const String clientId = "stc" + String(RANDOM_REG32, HEX) + String(RANDOM_REG32, HEX);
+
+  if (mqttClient.connect(clientId.c_str(), config.mqtt.user, config.mqtt.pass)) {
     // once per connection: every new subscription makes the broker resend retained messages
     mqttClient.subscribe(mqttTopic("#").c_str());
-    mqttRetryCount = 0;
-    mqttRetryWait = 0;
-    return;
   }
 
+  // Randomized truncated binary exponential backoff. Also after a success: a server that
+  // hangs up right after the login must not be called again without a pause.
   lastConnect = millis();
-
-  // randomized truncated binary exponential backoff
   mqttRetryWait = 1 << (10 + min(mqttRetryCount, 5));
   mqttRetryWait += RANDOM_REG32 % mqttRetryWait;
   mqttRetryCount++;

@@ -107,4 +107,5 @@ Numbers that are not available are sent as `nan`.
 
 MQTT 3.1.1 over TLS. Topics are `user/<user>/device/<mac>/<setting>` with the
 settings of `/control`; the device publishes `sensorTemperature` (K) once per
-minute while it is controlling. Who may use which topic is decided by the broker.
+minute while it is controlling. Who may use which topic is decided by the broker;
+`stc-server` allows every account `user/<user>/#` only. The client id is random.

@@ -81,9 +81,10 @@ void sanitize() {
   sanitizeSchedule(config.weekly);
   sanitizeSchedule(config.nightly);
 
-  if (static_cast<uint8_t>(config.mqtt.server[0]) == UCHAR_MAX) {
-    save(config.mqtt.server, sizeof(config.mqtt.server), "mqtt.bavartec.de");
-    config.mqtt.port = 8883;
+  // The first server is switched off. Whoever gets hold of its name must not get the
+  // login of a box, let alone control over it.
+  if (static_cast<uint8_t>(config.mqtt.server[0]) == UCHAR_MAX || strncmp(config.mqtt.server, "mqtt.bavartec.de", sizeof(config.mqtt.server)) == 0) {
+    config.mqtt = MQTTConfig("mqtt.cartain.de", "8883", "", "");
   }
 
   if (config.mqtt.port == 0 || config.mqtt.port == USHRT_MAX) {
